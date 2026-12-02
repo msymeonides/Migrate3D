@@ -56,8 +56,9 @@ def init_progress_tracker(optional_flags):
     if optional_flags.get("helicity", False):
         steps.append("Helicity")
     steps.append("Summary")
-    if optional_flags.get("pca_xgb", False):
-        steps.extend(["PCA", "XGB"])
+    steps.extend(["PCA", "UMAP"])
+    if optional_flags.get("xgb", False):
+        steps.append("XGB")
     if optional_flags.get("contacts", False):
         steps.append("Contacts")
     if optional_flags.get("attractors", False):

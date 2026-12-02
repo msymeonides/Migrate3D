@@ -14,7 +14,7 @@ from governor import migrate3D
 from shared_state import messages, thread_lock, get_progress, init_progress_tracker, is_aborted
 
 
-# Welcome to Migrate3D version 3.1, major release (July 2026) to accompany publication.
+# Welcome to Migrate3D version 3.2 (December 2026), minor update.
 # Please see README.md before running this package.
 # Migrate3D was developed by Menelaos Symeonides, Emily Mynar, Matthew Kinahan and Jonah Harris
 # at the University of Vermont, funded by NIH R56-AI172486 and NIH R01-AI172486 (PI: Markus Thali).
@@ -154,7 +154,7 @@ app.layout = dbc.Container(
             style={"fontWeight": "normal", "color": "#555", "textAlign": "center"}
         ),
         html.H6(
-            "Version 3.1, published July 2026. Developed at the University of Vermont by Menelaos Symeonides, Emily Mynar, Matt Kinahan, and Jonah Harris.",
+            "Version 3.2, published December 2026. Developed at the University of Vermont by Menelaos Symeonides, Emily Mynar, Matt Kinahan, and Jonah Harris.",
             style={"fontWeight": "normal", "color": "#555", "textAlign": "center"}
         ),
         html.Hr(),
@@ -341,7 +341,7 @@ app.layout = dbc.Container(
                                             'value': 'Attractors'},
                                         {'label': ' Helicity (calculates additional summary features; use for tracks which exhibit helical motion)',
                                             'value': 'Helicity'},
-                                        {'label': ' Generate Figures (creates figures for summary features, PCA, and MSD)',
+                                        {'label': ' Generate Figures (creates figures for summary features, PCA, UMAP, and MSD)',
                                             'value': 'Generate Figures'}
                                     ],
                                     value=default_options,
@@ -358,7 +358,7 @@ app.layout = dbc.Container(
                                             ),
                                 html.Hr(),
                                 html.H6(
-                                    children='Enter subset of categories to be used during PCA and XGBoost analysis (separate category IDs with a space). Leave blank to use all categories.'
+                                    children='Enter subset of categories to be used during PCA, UMAP, and XGBoost analysis (separate category IDs with a space). Leave blank to use all categories.'
                                 ),
                                 dcc.Input(id='PCA_filter', placeholder='e.g. 4 5 6', style={'width': '250px'}),
                                 html.Hr(),
@@ -550,7 +550,7 @@ def run_migrate_thread(args):
             options is not None and "ContactDivFilter" in options
     )
     optional_flags = {
-        "pca_xgb": parameters.get("infile_categories", False),
+        "xgb": parameters.get("infile_categories", False),
         "contacts": True if options and "Contacts" in options else False,
         "attractors": True if options and "Attractors" in options else False,
         "helicity": True if options and "Helicity" in options else False,
@@ -1225,4 +1225,4 @@ app.clientside_callback(
 
 
 if __name__ == '__main__':
-    app.run(port=5555, debug=True)
+    app.run(port=5555, debug=True, use_reloader=False)

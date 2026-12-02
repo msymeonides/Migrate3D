@@ -1,10 +1,12 @@
 import itertools
+import logging
 import numpy as np
 import pandas as pd
 from sklearn.decomposition import PCA
 from sklearn.feature_selection import VarianceThreshold
 from sklearn.metrics import accuracy_score, classification_report
 from sklearn.model_selection import train_test_split, RandomizedSearchCV, StratifiedKFold
+from sklearn.neighbors import NearestNeighbors
 from sklearn.preprocessing import StandardScaler, LabelEncoder
 import scikit_posthocs as sp
 from scipy import stats
@@ -19,7 +21,7 @@ class XGBAbortException(Exception):
     pass
 
 
-min_required_pca = 5            # Minimum number of samples for PCA
+min_required_group_test = 5     # Minimum number of samples per tested category
 min_required_xgb = 10           # Minimum number of samples for XGBoost
 min_required_train_test = 20    # Minimum for using Train-Test Split method in XGBoost
 test_size = 0.4                 # Proportion of data to use for testing when using Train-Test Split method in XGBoost
@@ -33,7 +35,10 @@ def safe_ml_operation(operation_func, error_step=None, *args, **kwargs):
         return operation_func(*args, **kwargs)
     except XGBAbortException:
         raise
-    except Exception:
+    except Exception as error:
+        logging.exception("%s analysis failed", operation_func.__name__)
+        with thread_lock:
+            messages.append(f"{error_step or operation_func.__name__} analysis failed: {error}")
         if error_step:
             complete_progress_step(error_step)
 
@@ -42,7 +47,12 @@ def remove_near_zero_variance(df, threshold=None):
     if threshold is None:
         threshold = variance_threshold
     selector = VarianceThreshold(threshold=threshold)
-    feature_mask = selector.fit(df).get_support()
+    try:
+        feature_mask = selector.fit(df).get_support()
+    except ValueError:
+        if not hasattr(selector, 'variances_') or (selector.variances_ > threshold).any():
+            raise
+        feature_mask = np.zeros(df.shape[1], dtype=bool)
     removed_features = df.columns[~feature_mask].tolist()
     df_filtered = df.loc[:, feature_mask]
 
@@ -54,10 +64,9 @@ def apply_category_filter(df, cat_filter):
         return df
     if pd.api.types.is_numeric_dtype(df['Category']):
         try:
-            filter_vals = [int(x) for x in cat_filter]
+            filter_vals = pd.to_numeric(cat_filter)
         except ValueError:
             filter_vals = cat_filter
-        df.loc[:, 'Category'] = df['Category'].astype(int)
     else:
         filter_vals = [str(x) for x in cat_filter]
     filtered_df = df[df['Category'].isin(filter_vals)]
@@ -185,6 +194,15 @@ def create_aggregation_sheet(df, feature_groups, aggregated_df, writer):
             comparison_df.to_excel(writer, sheet_name=sheet_name, index=False)
 
 
+def log_transform_features(features):
+    return np.sign(features) * np.log(np.abs(features) + 1)
+
+
+def scale_features(features, scaler):
+    scaled = scaler.transform(features)
+    return pd.DataFrame(scaled, columns=features.columns, index=features.index)
+
+
 def preprocess_features_with_variance_filter(df, writer=None, analysis_type=""):
     df_features = df.drop(['Object ID', 'Category'], axis=1)
     categories = df['Category']
@@ -208,7 +226,7 @@ def preprocess_features_with_variance_filter(df, writer=None, analysis_type=""):
         df_after_zero_filter.insert(1, 'Category', categories)
         df_after_zero_filter.to_excel(writer, sheet_name='2. Remove Non-Moving Objs.', index=False)
 
-    log_data = np.sign(df_features) * np.log(np.abs(df_features) + 1)
+    log_data = log_transform_features(df_features)
     log_data = log_data.replace([np.inf, -np.inf], np.nan)
     log_data = log_data.dropna()
     categories = categories.loc[log_data.index]
@@ -224,9 +242,7 @@ def preprocess_features_with_variance_filter(df, writer=None, analysis_type=""):
 
         return log_data, categories, {}, []
 
-    scaler = StandardScaler()
-    scaled_data = scaler.fit_transform(log_data)
-    scaled_df = pd.DataFrame(scaled_data, columns=log_data.columns, index=log_data.index)
+    scaled_df = scale_features(log_data, StandardScaler().fit(log_data))
 
     if writer is not None:
         scaled_data_with_ids = scaled_df.copy()
@@ -246,6 +262,9 @@ def preprocess_features_with_variance_filter(df, writer=None, analysis_type=""):
             messages.append(
                 f"Removed {len(removed_features)} near-zero variance feature(s) from {analysis_type}: {format_feature_list(removed_features)}")
             messages.append('')
+
+    if scaled_df_filtered.empty:
+        return scaled_df_filtered, categories, {}, removed_features
 
     feature_groups = detect_correlated_features(scaled_df_filtered, threshold=correlation_threshold)
     aggregated_features, feature_mapping = aggregate_correlated_features(scaled_df_filtered, feature_groups)
@@ -343,55 +362,43 @@ def adaptive_hyperparameter_grid(total_samples, is_pairwise=False):
 
 def optimize_hyperparameters_adaptive(x_train, y_train, use_kfold=False, is_pairwise=False):
     total_samples = len(x_train)
-    param_grid = adaptive_hyperparameter_grid(total_samples, is_pairwise)
-
-    model = xgb.XGBClassifier(
-        objective='multi:softmax',
-        eval_metric='mlogloss',
-        num_class=len(np.unique(y_train)),
-        n_jobs=-1
-    )
-
-    try:
+    _, class_sizes = np.unique(y_train, return_counts=True)
+    if len(class_sizes) >= 2 and class_sizes.min() >= 2:
+        cv_folds = min(5 if use_kfold else 3, int(class_sizes.min()))
+        cv_strategy = cv_folds
         if use_kfold:
-            min_class_size = np.bincount(y_train).min()
-            cv_folds = min(5, min_class_size, total_samples // len(np.unique(y_train)))
-            cv_folds = max(2, cv_folds)
-
             cv_strategy = StratifiedKFold(n_splits=cv_folds, shuffle=True, random_state=random_seed)
-        else:
-            cv_strategy = 3
 
+        model = xgb.XGBClassifier(
+            objective='multi:softmax',
+            eval_metric='mlogloss',
+            num_class=len(class_sizes),
+            n_jobs=-1
+        )
         n_iter = 25 if is_pairwise and total_samples < 50 else (50 if total_samples < 50 else 100)
         if is_pairwise and total_samples >= 50:
             n_iter = 50
 
         random_search = RandomizedSearchCV(
             estimator=model,
-            param_distributions=param_grid,
+            param_distributions=adaptive_hyperparameter_grid(total_samples, is_pairwise),
             n_iter=n_iter,
             cv=cv_strategy,
             scoring='accuracy',
             n_jobs=-1,
             random_state=random_seed,
         )
+        try:
+            random_search.fit(x_train, y_train)
+            return random_search.best_params_
+        except Exception:
+            pass
 
-        random_search.fit(x_train, y_train)
-        return random_search.best_params_
-
-    except Exception:
-        if total_samples < 50:
-            return {
-                'n_estimators': 100, 'learning_rate': 0.1, 'max_depth': 3,
-                'gamma': 0.0, 'subsample': 1.0, 'colsample_bytree': 1.0,
-                'min_child_weight': 1, 'reg_alpha': 0.0, 'reg_lambda': 0.0
-            }
-        else:
-            return {
-                'n_estimators': 100, 'learning_rate': 0.1, 'max_depth': 5,
-                'gamma': 0.0, 'subsample': 1.0, 'colsample_bytree': 1.0,
-                'min_child_weight': 1, 'reg_alpha': 0.0, 'reg_lambda': 0.0
-            }
+    return {
+        'n_estimators': 100, 'learning_rate': 0.1, 'max_depth': 3 if total_samples < 50 else 5,
+        'gamma': 0.0, 'subsample': 1.0, 'colsample_bytree': 1.0,
+        'min_child_weight': 1, 'reg_alpha': 0.0, 'reg_lambda': 0.0
+    }
 
 
 def train_and_evaluate(x_train, y_train, x_test, y_test, params):
@@ -549,16 +556,28 @@ def xgb_output(writer, results_data):
         pass
 
 
-def xgboost(df_selected, output_file, features, categories, suffix=""):
+def xgboost(df_selected, output_file, features, categories, suffix="", use_umap=False):
     save_xgb = output_file + f'_XGB{suffix}.xlsx'
     results_data = {}
 
-    category_counts = pd.Series(categories).value_counts()
-    use_kfold = any(count < min_required_xgb for count in category_counts)
+    category_counts = categories.value_counts()
+    singletons = category_counts[category_counts == 1].index
+    if len(singletons):
+        categories = categories[~categories.isin(singletons)]
+        features = features.loc[categories.index]
+        with thread_lock:
+            messages.append(f"XGBoost{suffix} excluded categories with one usable track: "
+                            + ", ".join(map(str, singletons)))
+    category_counts = category_counts[category_counts >= 2]
+    if len(category_counts) < 2:
+        return
+    use_kfold = not use_umap and category_counts.min() < min_required_xgb
 
     x_train, x_test, y_train, y_test, label_encoder, is_kfold = prepare_data_for_training(
         features, categories, use_kfold=use_kfold)
 
+    if use_umap:
+        x_train, x_test = fit_umap_split(x_train, x_test)
     best_params = optimize_hyperparameters_adaptive(x_train, y_train, is_kfold)
 
     if not is_kfold:
@@ -579,7 +598,7 @@ def xgboost(df_selected, output_file, features, categories, suffix=""):
         y_pred = y_pred_full
 
     feature_importance = pd.DataFrame({
-        'Feature': features.columns.tolist(),
+        'Feature': x_train.columns.tolist(),
         'Importance': model.feature_importances_
     }).sort_values(by='Importance', ascending=False)
 
@@ -649,8 +668,9 @@ def xgboost(df_selected, output_file, features, categories, suffix=""):
                 if pair_data.empty or pair_labels.empty:
                     continue
 
-                pair_category_counts = pd.Series(pair_labels).value_counts()
-                pair_use_kfold = any(count < min_required_xgb for count in pair_category_counts)
+                pair_category_counts = category_counts.loc[[cat1, cat2]]
+                pair_min_count = int(pair_category_counts.min())
+                pair_use_kfold = not use_umap and pair_min_count < min_required_xgb
                 total_pair_samples = len(pair_labels)
 
                 cache_key = f"{pair_use_kfold}_{total_pair_samples//10*10}"
@@ -673,7 +693,7 @@ def xgboost(df_selected, output_file, features, categories, suffix=""):
                         **best_params_pair
                     )
 
-                    cv_folds = max(2, min(3, len(pair_labels) // 4))
+                    cv_folds = min(pair_min_count, max(2, min(3, len(pair_labels) // 4)))
                     cv_strategy = StratifiedKFold(n_splits=cv_folds, shuffle=True, random_state=random_seed)
 
                     y_true_all = []
@@ -699,6 +719,8 @@ def xgboost(df_selected, output_file, features, categories, suffix=""):
                     x_train_pair, x_test_pair, y_train_pair, y_test_pair, label_encoder_pair, _ = prepare_data_for_training(
                         pair_data, pair_labels, use_kfold=pair_use_kfold)
 
+                    if use_umap:
+                        x_train_pair, x_test_pair = fit_umap_split(x_train_pair, x_test_pair)
                     if cache_key in param_cache:
                         best_params_pair = param_cache[cache_key]
                     else:
@@ -717,6 +739,7 @@ def xgboost(df_selected, output_file, features, categories, suffix=""):
 
                     y_true_all = y_test_pair
                     y_pred_all = model_pair.predict(x_test_pair)
+                    pair_data = x_train_pair
 
                 feature_importance_pair = pd.DataFrame({
                     'Feature': pair_data.columns.tolist(),
@@ -769,111 +792,247 @@ def xgboost(df_selected, output_file, features, categories, suffix=""):
         xgb_output(writer, results_data)
 
 
-def pca(df_selected, df_processed, categories, savefile):
-    if df_processed.empty or len(df_processed) < 4 or df_processed.shape[1] < 4:
+def write_embedding_tests(scores, axes, writer):
+    counts = scores['Category'].value_counts()
+    eligible = counts[counts >= min_required_group_test].index
+    if len(eligible) < 2:
+        return
+
+    tested = scores[scores['Category'].isin(eligible)]
+    groups = tested.groupby('Category', observed=True)
+    results = {}
+    for axis in axes:
+        if tested[axis].nunique() < 2:
+            continue
+        results[axis] = stats.kruskal(*(group[axis].to_numpy() for _, group in groups))
+        sp.posthoc_dunn(tested, val_col=axis, group_col='Category', p_adjust='holm').to_excel(
+            writer, sheet_name=f'{axis} tests'
+        )
+    if not results:
+        return
+
+    pd.DataFrame.from_dict(results, orient='index', columns=['Statistic', 'P value']).to_excel(
+        writer, sheet_name='Kruskal-Wallis'
+    )
+    significant = writer.book.add_format({'bg_color': 'yellow'})
+    highlight = {'type': 'cell', 'criteria': '<=', 'value': 0.05, 'format': significant}
+    writer.sheets['Kruskal-Wallis'].conditional_format(1, 2, len(results), 2, highlight)
+    for axis in results:
+        writer.sheets[f'{axis} tests'].conditional_format(1, 1, len(eligible), len(eligible), highlight)
+
+
+def embedding_scores(df_selected, index, values, axes):
+    scores = df_selected.loc[index, ['Object ID', 'Category']].reset_index(drop=True)
+    return scores.join(pd.DataFrame(values, columns=axes))
+
+
+def pca(df_selected, df_processed, savefile):
+    if len(df_processed) < 2:
         with thread_lock:
-            messages.append("Not enough data for PCA, bypassing...")
-            messages.append('')
-        complete_progress_step("PCA")
+            messages.append("PCA requires at least two usable tracks.")
         return None
 
+    model = PCA()
+    transformed = model.fit_transform(df_processed)
+    cumulative_variance = np.cumsum(model.explained_variance_ratio_)
+    n_components = min(len(cumulative_variance), max(2, np.searchsorted(cumulative_variance, 0.95) + 1))
+    axes = [f'PC{i + 1}' for i in range(n_components)]
+    scores = embedding_scores(df_selected, df_processed.index, transformed[:, :n_components], axes)
+
+    explained = pd.DataFrame({'Explained variance ratio': model.explained_variance_ratio_[:n_components]}, index=axes)
+    loadings = pd.DataFrame(model.components_[:n_components].T, index=df_processed.columns, columns=axes)
+    with pd.ExcelWriter(f'{savefile}_PCA.xlsx', engine='xlsxwriter') as writer:
+        scores.to_excel(writer, sheet_name='PC scores', index=False)
+        explained.to_excel(writer, sheet_name='PC explained variance')
+        loadings.to_excel(writer, sheet_name='PC features')
+        write_embedding_tests(scores, axes, writer)
+
     with thread_lock:
-        messages.append('Starting PCA...')
+        messages.append(f"PCA done with {n_components} components explaining {cumulative_variance[n_components - 1]:.1%} of variance.")
+    return scores
 
-    valid_idx = ~df_processed.isnull().any(axis=1)
-    df_processed = df_processed[valid_idx]
-    categories = categories.loc[df_processed.index]
-    df_selected = df_selected.loc[df_processed.index]
 
-    object_ids = df_selected['Object ID'].values
+def make_umap(features, *, n_components=None, n_neighbors=15, min_dist=0.1, seed=random_seed):
+    from umap import UMAP
 
-    pca_full = PCA()
-    pca_full.fit(df_processed)
-    cumulative_variance = np.cumsum(pca_full.explained_variance_ratio_)
-    n_components_95 = np.argmax(cumulative_variance >= 0.95) + 1
-    n_components_95 = max(2, n_components_95)
-    pca_model = PCA(n_components=n_components_95)
-    pcscores = pca_model.fit_transform(df_processed)
+    return UMAP(
+        n_components=n_components if n_components is not None else min(4, max(2, features.shape[1]), len(features) - 1),
+        n_neighbors=min(n_neighbors, len(features) - 1),
+        metric='euclidean',
+        min_dist=min_dist,
+        init='random',
+        compatibility_layout=True,
+        random_state=seed,
+        n_jobs=1,
+    )
 
-    df_expl_var = pd.DataFrame(pca_model.explained_variance_ratio_)
-    df_expl_var.columns = ["Explained variance ratio"]
-    df_expl_var.index = [f'PC{i+1}' for i in range(n_components_95)]
 
-    pc_score_data = {
-        'Object ID': object_ids,
-        'Category': categories.values,
+def umap_neighbor_overlap(coordinates, reference_neighbors, evaluation_sizes):
+    embedded_neighbors = (
+        NearestNeighbors(n_neighbors=reference_neighbors.shape[1])
+        .fit(coordinates)
+        .kneighbors(return_distance=False)
+    )
+    matched_totals = np.zeros(len(evaluation_sizes), dtype=np.int64)
+    for start in range(0, len(coordinates), 2048):
+        rows = slice(start, start + 2048)
+        matches = reference_neighbors[rows, :, None] == embedded_neighbors[rows, None, :]
+        for i, k in enumerate(evaluation_sizes):
+            matched_totals[i] += matches[:, :k, :k].sum()
+    return np.mean(matched_totals / (len(coordinates) * np.asarray(evaluation_sizes)))
+
+
+def tune_umap_plot(features, max_components):
+    n_tracks = len(features)
+    # Use broader neighborhoods for the plots to preserve structure beyond small local groups.
+    neighbor_counts = sorted({min(k, n_tracks - 1) for k in (15, 30, 50, 75)})
+    evaluation_sizes = sorted({min(k, (n_tracks - 1) // 4) for k in (15, 50)})
+    reference_neighbors = (
+        NearestNeighbors(n_neighbors=max(evaluation_sizes))
+        .fit(features)
+        .kneighbors(return_distance=False)
+    )
+    seeds = (random_seed, random_seed + 1)
+    tolerance = 0.01
+    selection_score = 'Worst-seed biplot overlap'
+    trials = []
+    with thread_lock:
+        messages.append(f"Tuning the UMAP plot on all {n_tracks} usable tracks...")
+    for components, neighbors, min_dist in itertools.product(range(2, max_components + 1), neighbor_counts, (0.1, 0.4)):
+        trial = {
+            'Components': components,
+            'Neighbors': neighbors,
+            'Minimum distance': min_dist,
+            'Default': components == max_components and neighbors == min(15, n_tracks - 1) and min_dist == 0.1,
+            'Selected': False,
+        }
+        try:
+            biplot_scores = []
+            full_scores = []
+            axis_pairs = tuple(itertools.combinations(range(components), 2))
+            for seed in seeds:
+                model = make_umap(features, n_components=components, n_neighbors=neighbors, min_dist=min_dist, seed=seed)
+                embedding = model.fit_transform(features)
+                # Score every pair of axes that the exported plots will show.
+                biplot_scores.append(np.mean([
+                    umap_neighbor_overlap(embedding[:, pair], reference_neighbors, evaluation_sizes)
+                    for pair in axis_pairs
+                ]))
+                full_scores.append(
+                    biplot_scores[-1] if components == 2
+                    else umap_neighbor_overlap(embedding, reference_neighbors, evaluation_sizes)
+                )
+            trial.update({
+                'Mean biplot overlap': np.mean(biplot_scores),
+                selection_score: min(biplot_scores),
+                'Mean full-embedding overlap': np.mean(full_scores),
+            })
+        except (ValueError, RuntimeError) as error:
+            trial.update({selection_score: np.nan, 'Error': str(error)})
+        trials.append(trial)
+
+    trials = pd.DataFrame(trials)
+    within_tolerance = trials[trials[selection_score] >= trials[selection_score].max() - tolerance]
+    choice = {}
+    if not within_tolerance.empty:
+        selected = within_tolerance.sort_values(
+            ['Components', selection_score, 'Mean biplot overlap', 'Default'],
+            ascending=[True, False, False, False],
+        ).iloc[0]
+        trials.loc[selected.name, 'Selected'] = True
+        choice = {
+            'n_components': int(selected['Components']),
+            'n_neighbors': int(selected['Neighbors']),
+            'min_dist': float(selected['Minimum distance']),
+        }
+    metadata = {
+        'Tuning tracks': n_tracks,
+        'Tuning selection metric': 'Worst-seed mean fraction of neighbors retained across the biplots',
+        'Overlap evaluation neighbors': ', '.join(map(str, evaluation_sizes)),
+        'Tuning seeds': ', '.join(map(str, seeds)),
+        'Overlap tolerance for fewer components': tolerance,
     }
-    for i in range(n_components_95):
-        pc_score_data[f'PC{i+1}'] = pcscores[:, i]
+    return choice, trials, metadata
 
-    df_pcscores = pd.DataFrame(pc_score_data)
 
-    df_features = pd.DataFrame(pca_model.components_)
-    df_features.columns = df_processed.columns
-    df_features.index = [f'PC{i+1}' for i in range(n_components_95)]
-    df_features = df_features.T
+def umap_embedding(df_selected, df_processed, savefile):
+    if len(df_processed) < 3:
+        with thread_lock:
+            messages.append("UMAP requires at least three usable tracks.")
+        return None
 
-    kruskal_result_list = []
-    def kw_test(pc_kw):
-        kruskal = stats.kruskal(
-            *[group[pc_kw].values for name, group in df_pcscores.groupby('Category')],
-            nan_policy='omit'
-        )
-        df_result = pd.DataFrame({kruskal})
-        return df_result
-
-    for pc_kw_no in range(1, n_components_95 + 1):
-        pc_current = f"PC{pc_kw_no}"
-        kruskal_result_list.append(kw_test(pc_current))
-
-    df_kruskal = pd.concat(kruskal_result_list)
-    df_kruskal.index = [f'PC{i+1}' for i in range(n_components_95)]
-
-    posthoc_tests = {}
-    for i in range(1, n_components_95 + 1):
-        pc_name = f'PC{i}'
-        posthoc_tests[pc_name] = sp.posthoc_dunn(
-            df_pcscores, val_col=pc_name, group_col='Category', p_adjust='holm'
-        )
-
-    save_pca = savefile + '_PCA.xlsx'
-    writer = pd.ExcelWriter(save_pca, engine='xlsxwriter')
-    df_pcscores.to_excel(writer, sheet_name='PC scores', index=False)
-    df_expl_var.to_excel(writer, sheet_name='PC explained variance', index=True)
-    df_features.to_excel(writer, sheet_name='PC features', index=True)
-    df_kruskal.to_excel(writer, sheet_name='Kruskal-Wallis', index=True)
-
-    for pc_name, test_df in posthoc_tests.items():
-        pd.DataFrame(test_df).to_excel(writer, sheet_name=f'{pc_name} tests', index=True)
-
-    workbook = writer.book
-    format_white = workbook.add_format({'bg_color': 'white'})
-    format_yellow = workbook.add_format({'bg_color': 'yellow'})
-
-    def highlight_objs(x, sheet_name):
-        x.conditional_format('A1:ZZ100', {'type': 'blanks', 'format': format_white})
-        if sheet_name == 'Kruskal-Wallis':
-            x.conditional_format('C2:C100', {
-                'type': 'cell', 'criteria': '<=', 'value': 0.05, 'format': format_yellow
-            })
-        else:
-            x.conditional_format('B2:L12', {
-                'type': 'cell', 'criteria': '<=', 'value': 0.05, 'format': format_yellow
-            })
-
-    sheets_to_highlight = ['Kruskal-Wallis'] + [f'PC{i+1} tests' for i in range(n_components_95)]
-    for sheet in sheets_to_highlight:
-        if sheet in writer.sheets:
-            worksheet = writer.sheets[sheet]
-            highlight_objs(worksheet, sheet)
-
-    writer.close()
+    model = make_umap(df_processed)
+    trials = None
+    if len(df_processed) >= 12:
+        choice, trials, tuning_settings = tune_umap_plot(df_processed, model.n_components)
+        model.set_params(**choice)
+        tuning_settings['Parameter selection'] = 'Optimized' if choice else 'Defaults (no valid tuning results)'
+    else:
+        tuning_settings = {'Parameter selection': 'Defaults (fewer than 12 usable tracks)'}
     with thread_lock:
-        msg = f" PCA done with {n_components_95} components explaining {cumulative_variance[n_components_95-1]:.1%} of variance."
-        messages[-1] += msg
-    complete_progress_step("PCA")
+        messages.append(f"UMAP plot settings: {tuning_settings['Parameter selection']}, "
+                        f"{model.n_components} dimensions, {model.n_neighbors} neighbors, "
+                        f"minimum distance {model.min_dist:g}.")
+    values = model.fit_transform(df_processed)
+    axes = [f'UMAP{i + 1}' for i in range(model.n_components)]
+    scores = embedding_scores(df_selected, df_processed.index, values, axes)
+    settings = {
+        'Components': model.n_components,
+        'Neighbors': model.n_neighbors,
+        'Metric': model.metric,
+        'Minimum distance': model.min_dist,
+        'Initialization': model.init,
+        'Compatibility layout': model.compatibility_layout,
+        'Random seed': model.random_state,
+        'Category tests': 'Exploratory tests of individual embedding coordinates',
+        **tuning_settings,
+    }
+    with pd.ExcelWriter(f'{savefile}_UMAP.xlsx', engine='xlsxwriter') as writer:
+        scores.to_excel(writer, sheet_name='UMAP scores', index=False)
+        pd.DataFrame(settings.items(), columns=['Setting', 'Value']).to_excel(
+            writer, sheet_name='UMAP settings', index=False
+        )
+        if trials is not None:
+            trials.to_excel(writer, sheet_name='UMAP tuning', index=False)
+        write_embedding_tests(scores, axes, writer)
+    with thread_lock:
+        messages.append(f"UMAP done with {model.n_components} dimensions.")
+    return scores
 
-    return df_pcscores
+
+def fit_umap_split(train, test):
+    # The caller has already removed invalid rows using rules that do not depend on the dataset.
+    log_train = log_transform_features(train)
+    scaler = StandardScaler().fit(log_train)
+    scaled_train = scale_features(log_train, scaler)
+    selected_train, _ = remove_near_zero_variance(scaled_train)
+    if selected_train.empty:
+        raise ValueError('No varying features in the UMAP training split.')
+    groups = detect_correlated_features(selected_train, correlation_threshold)
+    train_features, _ = aggregate_correlated_features(selected_train, groups)
+    scaled_test = scale_features(log_transform_features(test), scaler)
+    test_features, _ = aggregate_correlated_features(scaled_test, groups)
+
+    model = make_umap(train_features)
+    train_values = model.fit_transform(train_features)
+    test_values = model.transform(test_features)
+    axes = [f'UMAP{i + 1}' for i in range(model.n_components)]
+    return (pd.DataFrame(train_values, columns=axes, index=train.index),
+            pd.DataFrame(test_values, columns=axes, index=test.index))
+
+
+def run_xgb_features(df, savefile, verbose, suffix):
+    selected, _, _ = prepare_data_for_analysis(df, min_required_xgb)
+    if selected is None or selected['Category'].nunique() < 2:
+        return
+    if verbose:
+        with pd.ExcelWriter(f'{savefile}_XGB{suffix}_Verbose.xlsx', engine='xlsxwriter') as writer:
+            features, categories, _, _ = preprocess_features_with_variance_filter(selected, writer, "XGBoost")
+    else:
+        features, categories, _, _ = preprocess_features_with_variance_filter(selected, None, "XGBoost")
+
+    if not features.empty and categories.nunique() >= 2:
+        xgboost(selected, savefile, features, categories, suffix)
 
 
 def ml_analysis(df_sum, parameters, savefile):
@@ -891,86 +1050,53 @@ def ml_analysis(df_sum, parameters, savefile):
     df_sum = df_sum.drop(columns=exclude_features, errors='ignore')
     df_selected = apply_category_filter(df_sum, parameters.get('pca_filter'))
 
-    df_pca, categories_pca, features_pca = prepare_data_for_analysis(df_selected, min_required_pca, "PCA")
-    df_xgb, categories_xgb, features_xgb = prepare_data_for_analysis(df_selected, min_required_xgb, "XGBoost")
-
-    df_pcscores = None
-
-    if df_pca is not None:
-        if parameters.get('verbose', False):
-            verbose_file_pca = f'{savefile}_PCA_Verbose.xlsx'
-            with pd.ExcelWriter(verbose_file_pca, engine='xlsxwriter') as writer:
-                df_processed_pca, categories_filtered_pca, feature_mapping_pca, removed_features_pca = (
-                    preprocess_features_with_variance_filter(df_pca, writer, "PCA"))
+    verbose = parameters.get('verbose', False)
+    processed = pd.DataFrame()
+    if not df_selected.empty:
+        if verbose:
+            with pd.ExcelWriter(f'{savefile}_PCA_Verbose.xlsx', engine='xlsxwriter') as writer:
+                processed, _, _, _ = preprocess_features_with_variance_filter(df_selected, writer, "PCA and UMAP")
         else:
-            df_processed_pca, categories_filtered_pca, feature_mapping_pca, removed_features_pca = (
-                preprocess_features_with_variance_filter(df_pca, None, "PCA"))
+            processed, _, _, _ = preprocess_features_with_variance_filter(df_selected, None, "PCA and UMAP")
 
-        if df_processed_pca is not None and not df_processed_pca.empty:
-            df_pcscores = safe_ml_operation(pca, "PCA", df_pca, df_processed_pca, categories_filtered_pca, savefile)
-        else:
-            with thread_lock:
-                messages.append("PCA preprocessing resulted in empty dataset")
-            complete_progress_step("PCA")
-
+    df_pcscores = df_umap = None
+    has_varying_features = not processed.empty and (processed.var(ddof=0) > np.finfo(float).eps).any()
+    if not has_varying_features:
+        with thread_lock:
+            messages.append("PCA and UMAP skipped: no varying features remain after preprocessing.")
     else:
         with thread_lock:
-            messages.append(f"Insufficient data for PCA (requires at least {min_required_pca} samples per category)")
-        complete_progress_step("PCA")
+            messages.append("Starting PCA...")
+        df_pcscores = safe_ml_operation(pca, "PCA", df_selected, processed, savefile)
+    complete_progress_step("PCA")
 
-    with thread_lock:
-        messages.append('Starting XGBoost...')
-
-    if df_xgb is not None:
-        try:
-            if parameters.get('verbose', False):
-                verbose_file_xgb = f'{savefile}_XGB-Features_Verbose.xlsx'
-                with pd.ExcelWriter(verbose_file_xgb, engine='xlsxwriter') as writer:
-                    df_processed_xgb, categories_filtered_xgb, feature_mapping_xgb, removed_features_xgb = (
-                        preprocess_features_with_variance_filter(df_xgb, writer, "XGBoost"))
-            else:
-                df_processed_xgb, categories_filtered_xgb, feature_mapping_xgb, removed_features_xgb = (
-                    preprocess_features_with_variance_filter(df_xgb, None, "XGBoost"))
-
-            if df_processed_xgb is not None and not df_processed_xgb.empty:
-                safe_ml_operation(xgboost, "XGB", df_xgb, savefile, df_processed_xgb, categories_filtered_xgb, "-Features")
-            else:
-                with thread_lock:
-                    messages.append("XGBoost preprocessing resulted in empty dataset")
-                complete_progress_step("XGB")
-        except XGBAbortException:
-            pass
-        except Exception as e:
-            with thread_lock:
-                messages.append(f"Error in XGBoost analysis: {str(e)}")
-            complete_progress_step("XGB")
-    else:
+    if has_varying_features:
         with thread_lock:
-            messages.append(f"Insufficient data for XGBoost (requires at least {min_required_xgb} samples per category)")
+            messages.append("Starting UMAP...")
+        df_umap = safe_ml_operation(umap_embedding, "UMAP", df_selected, processed, savefile)
+    complete_progress_step("UMAP")
+
+    if parameters.get('infile_categories', True):
+        valid_tracks = df_selected.loc[processed.index]
+        counts = df_selected['Category'].value_counts()
+        eligible = counts[counts >= min_required_xgb].index
+        if valid_tracks.loc[valid_tracks['Category'].isin(eligible), 'Category'].nunique() >= 2:
+            with thread_lock:
+                messages.append("Starting XGBoost...")
+            safe_ml_operation(run_xgb_features, None, df_selected, savefile, verbose, "-Features")
+            if df_pcscores is not None:
+                safe_ml_operation(run_xgb_features, None, df_pcscores, savefile, verbose, "-PCscores")
+            if df_umap is not None:
+                selected, categories, raw_features = prepare_data_for_analysis(valid_tracks, min_required_xgb)
+                if categories is not None and categories.nunique() >= 2:
+                    safe_ml_operation(xgboost, None, selected, savefile, raw_features, categories, "-UMAPscores",
+                                      use_umap=True)
+        else:
+            with thread_lock:
+                messages.append("XGBoost skipped: fewer than two eligible categories remain.")
         complete_progress_step("XGB")
 
-    if df_pcscores is not None:
-        df_pcscores_xgb, categories_pcscores, features_pcscores = prepare_data_for_analysis(df_pcscores, min_required_xgb, "XGBoost-PCscores")
-
-        if df_pcscores_xgb is not None:
-            if parameters.get('verbose', False):
-                verbose_file_pcscores = f'{savefile}_XGB-PCscores_Verbose.xlsx'
-                with pd.ExcelWriter(verbose_file_pcscores, engine='xlsxwriter') as writer:
-                    df_processed_pcscores, categories_filtered_pcscores, feature_mapping_pcscores, removed_features_pcscores = (
-                        preprocess_features_with_variance_filter(df_pcscores_xgb, writer, "XGBoost-PCscores"))
-            else:
-                df_processed_pcscores, categories_filtered_pcscores, feature_mapping_pcscores, removed_features_pcscores = (
-                    preprocess_features_with_variance_filter(df_pcscores_xgb, None, "XGBoost-PCscores"))
-
-            safe_ml_operation(xgboost, "XGB", df_pcscores_xgb, savefile, df_processed_pcscores, categories_filtered_pcscores, "-PCscores")
-
     with thread_lock:
-        msg = " XGBoost done."
-        messages[-1] += msg
-    complete_progress_step("XGB")
-
-    toc = time.time()
-    with thread_lock:
-        messages.append(f"Machine learning analysis done in {int(toc - tic)} seconds.")
+        messages.append(f"Machine learning analysis done in {int(time.time() - tic)} seconds.")
         messages.append('')
-    return df_pcscores
+    return df_pcscores, df_umap

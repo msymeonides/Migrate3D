@@ -7,6 +7,7 @@ import pandas as pd
 import plotly.colors
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
+from scipy.spatial import ConvexHull, QhullError
 from itertools import combinations
 
 colors = plotly.colors.qualitative.Plotly
@@ -991,23 +992,39 @@ def pca_3d_subplot(args):
     return (i, traces, scene_config, f'{x}, {y}, {z}')
 
 
-def pca_figures(df_pca, color_map=None):
-    pcs = ['PC1', 'PC2', 'PC3', 'PC4']
-    categories = sorted(df_pca['Category'].dropna().unique(), key=lambda x: str(x))
+def enclosing_outline_path(points, padding):
+    if len(points) > 2:
+        try:
+            points = points[ConvexHull(points).vertices]
+        except QhullError:
+            # Collinear or coincident points are bounded by their extrema.
+            axis = np.ptp(points, axis=0).argmax()
+            points = points[[points[:, axis].argmin(), points[:, axis].argmax()]]
+
+    # Buffer the hull outward to round the corners and keep edge points inside.
+    angles = np.linspace(0, 2 * np.pi, 24, endpoint=False)
+    offsets = padding * np.column_stack((np.cos(angles), np.sin(angles)))
+    buffered = (points[:, None] + offsets).reshape(-1, 2)
+    outline = buffered[ConvexHull(buffered).vertices]
+    return 'M ' + ' L '.join(f'{x},{y}' for x, y in outline) + ' Z'
+
+
+def embedding_figures(scores, axes, color_map=None):
+    categories = sorted(scores['Category'].dropna().unique(), key=lambda x: str(x))
     if color_map is None:
         color_map = get_category_color_map(categories)
 
     # 1D violin plots
-    pcafig_1d = make_subplots(rows=2, cols=2, subplot_titles=pcs)
-    for i, pc in enumerate(pcs):
+    fig_1d = make_subplots(rows=math.ceil(len(axes) / 2), cols=min(2, len(axes)), subplot_titles=axes)
+    for i, pc in enumerate(axes):
         row, col = divmod(i, 2)
         for cat in categories:
-            y = df_pca[df_pca['Category'] == cat][pc]
-            pcafig_1d.add_trace(
+            y = scores[scores['Category'] == cat][pc]
+            fig_1d.add_trace(
                 go.Violin(
                     y=y,
                     name=f'Cat {cat}',
-                    line_color=color_map[cat],
+                    line_color=color_map[str(cat)],
                     legendgroup=f'cat{cat}',
                     showlegend=(i == 0),
                     box_visible=True
@@ -1016,56 +1033,63 @@ def pca_figures(df_pca, color_map=None):
             )
 
     # 2D scatter plots
-    pc_pairs = list(combinations(pcs, 2))
-    pcafig_2d = make_subplots(rows=2, cols=3, subplot_titles=[f'{x} vs {y}' for x, y in pc_pairs])
-    for i, (x, y) in enumerate(pc_pairs):
+    axis_pairs = list(combinations(axes, 2))
+    fig_2d = None
+    if axis_pairs:
+        fig_2d = make_subplots(rows=math.ceil(len(axis_pairs) / 3), cols=min(3, len(axis_pairs)),
+                               subplot_titles=[f'{x} vs {y}' for x, y in axis_pairs])
+    for i, (x, y) in enumerate(axis_pairs):
         row, col = divmod(i, 3)
+        x_axis = 'x' if i == 0 else f'x{i + 1}'
+        fig_2d.update_yaxes(scaleanchor=x_axis, scaleratio=1, row=row + 1, col=col + 1)
+        plot_span = max(scores[x].max() - scores[x].min(), scores[y].max() - scores[y].min())
         for cat in categories:
-            df_cat = df_pca[df_pca['Category'] == cat]
-            pcafig_2d.add_trace(
+            df_cat = scores[scores['Category'] == cat]
+            fig_2d.add_trace(
                 go.Scatter(
                     x=df_cat[x],
                     y=df_cat[y],
                     mode='markers',
-                    marker=dict(color=color_map[cat], size=10),
+                    marker=dict(color=color_map[str(cat)], size=10),
                     name=f'Cat {cat}',
                     legendgroup=f'cat{cat}',
                     showlegend=(i == 0)
                 ),
                 row=row + 1, col=col + 1
             )
-        pcafig_2d.update_xaxes(title_text=x, row=row + 1, col=col + 1)
-        pcafig_2d.update_yaxes(title_text=y, row=row + 1, col=col + 1)
-    for i in range(1, 7):
-        pcafig_2d.update_xaxes(scaleanchor=f'y{i}', scaleratio=1, row=(i - 1) // 3 + 1, col=(i - 1) % 3 + 1)
-        pcafig_2d.update_yaxes(scaleanchor=f'x{i}', scaleratio=1, row=(i - 1) // 3 + 1, col=(i - 1) % 3 + 1)
-    pcafig_2d.update_layout(
-        width=None,
-        autosize=True,
-    )
+            if len(categories) > 1:
+                points = df_cat[[x, y]].to_numpy(dtype=float)
+                fig_2d.add_shape(
+                    type='path', path=enclosing_outline_path(points, 0.01 * (plot_span or 1.0)),
+                    line=dict(color=color_map[str(cat)]), layer='below', row=row + 1, col=col + 1
+                )
+        fig_2d.update_xaxes(title_text=x, row=row + 1, col=col + 1)
+        fig_2d.update_yaxes(title_text=y, row=row + 1, col=col + 1)
 
     # 3D scatter plots
-    pc_triples = list(combinations(pcs, 3))
-    n_rows = 2
-    pcafig_3d = make_subplots(
-        rows=n_rows, cols=2, specs=[[{'type': 'scene'}] * 2] * n_rows,
-        subplot_titles=[f'{x}, {y}, {z}' for x, y, z in pc_triples],
+    axis_triples = list(combinations(axes, 3))
+    if not axis_triples:
+        return fig_1d, fig_2d, None
+    n_rows = math.ceil(len(axis_triples) / 2)
+    fig_3d = make_subplots(
+        rows=n_rows, cols=min(2, len(axis_triples)), specs=[[{'type': 'scene'}] * min(2, len(axis_triples))] * n_rows,
+        subplot_titles=[f'{x}, {y}, {z}' for x, y, z in axis_triples],
         vertical_spacing=0.05, horizontal_spacing=0.05
     )
-    pcafig_3d.update_layout(
+    fig_3d.update_layout(
         height=1000 * n_rows,
         width=None,
         autosize=True
     )
-    for i, (x, y, z) in enumerate(pc_triples):
+    for i, (x, y, z) in enumerate(axis_triples):
         row, col = divmod(i, 2)
         for cat in categories:
-            df_cat = df_pca[df_pca['Category'] == cat]
-            pcafig_3d.add_trace(
+            df_cat = scores[scores['Category'] == cat]
+            fig_3d.add_trace(
                 go.Scatter3d(
                     x=df_cat[x], y=df_cat[y], z=df_cat[z],
                     mode='markers',
-                    marker=dict(color=color_map[cat], size=6),
+                    marker=dict(color=color_map[str(cat)], size=6),
                     name=f'Cat {cat}',
                     legendgroup=f'cat{cat}',
                     showlegend=(i == 0)
@@ -1073,7 +1097,7 @@ def pca_figures(df_pca, color_map=None):
                 row=row + 1, col=col + 1
             )
         scene_id = f'scene{1 + i}'
-        pcafig_3d.update_layout({
+        fig_3d.update_layout({
             scene_id: dict(
                 xaxis_title=x,
                 yaxis_title=y,
@@ -1082,7 +1106,7 @@ def pca_figures(df_pca, color_map=None):
             )
         })
 
-    return pcafig_1d, pcafig_2d, pcafig_3d
+    return fig_1d, fig_2d, fig_3d
 
 
 def msd_graphs(df_msd, df_msd_loglogfits_long, color_map):
@@ -1361,8 +1385,8 @@ def contacts_figures(df_contacts, df_contpercat, color_map=None):
 
 
 def save_all_figures(df_sum, df_segments, df_pca, df_msd, df_msd_loglogfits, df_contacts, df_contpercat,
-                     savefile, cat_provided, twodim_mode):
-    for df in [df_sum, df_segments, df_pca, df_msd, df_contacts, df_contpercat]:
+                     savefile, cat_provided, twodim_mode, df_umap=None):
+    for df in [df_sum, df_segments, df_pca, df_umap, df_msd, df_contacts, df_contpercat]:
         if df is not None and not df.empty:
             if 'Object ID' in df.columns:
                 df['Object ID'] = df['Object ID'].astype(int)
@@ -1402,16 +1426,17 @@ def save_all_figures(df_sum, df_segments, df_pca, df_msd, df_msd_loglogfits, df_
         print(f"Warning: Failed to generate tracks plots: {e}")
         pass
 
-    if cat_provided and df_pca is not None and not df_pca.empty:
-        pca_figs = pca_figures(df_pca, color_map=color_map)
-        fig_1d, fig_2d, fig_3d = pca_figs
-        with open(f'{savefile}_Figures_PCA.html', 'w', encoding='utf-8') as f:
-            f.write(fig_1d.to_html(full_html=True, include_plotlyjs='cdn', config={'responsive': True}))
-            f.write(fig_2d.to_html(full_html=True, include_plotlyjs=False, config={'responsive': True}))
-            fig3d_html = fig_3d.to_html(full_html=False, include_plotlyjs=False, config={'responsive': True})
-            f.write(f"<div style='width:95vw;'>{fig3d_html}</div>")
-    else:
-        pass
+    embedding_colors = get_category_color_map(categories)
+    for method, scores, prefix in [('PCA', df_pca, 'PC'), ('UMAP', df_umap, 'UMAP')]:
+        if scores is None or scores.empty:
+            continue
+        axes = [column for column in scores if column.startswith(prefix)][:4]
+        figures = embedding_figures(scores, axes, color_map=embedding_colors)
+        with open(f'{savefile}_Figures_{method}.html', 'w', encoding='utf-8') as f:
+            for index, figure in enumerate(figures):
+                if figure is not None:
+                    f.write(figure.to_html(full_html=False, include_plotlyjs='cdn' if index == 0 else False,
+                                           config={'responsive': True}))
 
     if df_msd_loglogfits_long is not None:
         msd_fig_all, msd_category_figs, fit_stats = msd_graphs(df_msd, df_msd_loglogfits_long, color_map)

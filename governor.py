@@ -236,7 +236,7 @@ def migrate3D(parent_id, time_for, x_for, y_for, z_for, timelapse_interval, arre
         df_contacts_per_category = None
 
         (df_sum, df_single_euclid, df_single_angle, df_msd, df_msd_sum_all, df_msd_avg_per_cat, df_msd_std_per_cat,
-         df_msd_loglogfits, df_pca, df_removed, euclidean_filtered_count) = summary_sheet(
+         df_msd_loglogfits, df_pca, df_umap, df_removed, euclidean_filtered_count) = summary_sheet(
             arr_segments, df_all_calcs, unique_objects, twodim_mode, parameters, arr_cats, savefile, all_angle_steps,
             all_angle_medians, df_removed
         )
@@ -385,7 +385,7 @@ def migrate3D(parent_id, time_for, x_for, y_for, z_for, timelapse_interval, arre
             df_sum_for_figs = df_sum.copy()
             save_all_figures(df_sum_for_figs, df_segments, df_pca, df_msd, df_msd_loglogfits,
                              df_contacts_summary, df_contacts_per_category, savefile,
-                             parameters['infile_categories'], twodim_mode)
+                             parameters['infile_categories'], twodim_mode, df_umap=df_umap)
             toc = tempo.time()
             with thread_lock:
                 msg = ' Done in {:.0f} seconds.'.format(int(round((toc - tic), 1)))

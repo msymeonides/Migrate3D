@@ -32,15 +32,17 @@ If an object has non-consecutive timepoints assigned to it (i.e. if an object's 
 
 ### Categories
 
-The Categories input file should be a .csv with object ID and object category. Please ensure that column headers are in the first row of the .csv file input. If no Categories file is imported, a default category ("0") will be assigned to every object, and the machine learning analyses (and anything else done per-category) will not be performed. 
+The Categories input file should be a .csv with object ID and object category. Please ensure that column headers are in the first row of the .csv file input. If no Categories file is imported, a default category ("0") will be assigned to every object. PCA and UMAP run when enough usable tracks remain. Category comparisons and XGBoost require at least two eligible categories.
 
 ## Installing and Running Migrate3D
+
+Use Python 3.12 or 3.13. On Windows 11 ARM64, use an x64 Python environment under emulation because PyArrow currently publishes Windows x64 wheels. On Intel Macs, pip selects the compatible NumPy and Numba releases using the platform markers in `requirements.txt`.
 
 These installation instructions involve the use of the command line. If you are not familiar with using the command line, just copy each line and paste into your prompt/terminal and press Enter. Once the process is complete, you will be able to paste in the next line and press Enter, and so on. Please enter one line at a time, and look for any prompts to accept terms or answer yes/no during installation. If "sudo" is used, you will need to enter your account password to proceed.
 
 ### On Windows (tested in Windows 10 and 11)
 
-1. First, download and install the latest version of Miniconda3 for Windows using all the default options during installation: https://www.anaconda.com/download/success
+1. Download and install the [Windows x86-64 version of Miniconda3](https://www.anaconda.com/download/success). Use the x86-64 installer on both x64 and ARM64 PCs.
 
 2. From the Start menu, open the Anaconda Prompt that was just installed. These commands will create a folder for Migrate3D and navigate to it:
 ```powershell
@@ -64,7 +66,7 @@ cd Migrate3D-main
 conda update conda
 ```
 ```powershell
-conda create --name Migrate3D
+conda create --name Migrate3D python=3.13
 ```
 ```powershell
 conda activate Migrate3D
@@ -100,7 +102,7 @@ conda deactivate
 ```
 ### On macOS (tested in Tahoe 26.x):
 
-1. Download and install the latest version of Miniconda3 for macOS: https://www.anaconda.com/download/success
+1. Install [Miniconda3 for Apple Silicon](https://www.anaconda.com/download/success) or use a `MacOSX-x86_64` installer from the [Miniconda archive](https://repo.anaconda.com/miniconda/) on an Intel Mac.
 
 2. Open a Terminal. These commands will create a folder for Migrate3D and navigate to it:
 ```bash
@@ -162,7 +164,7 @@ conda deactivate
 
 ### On Linux (tested in Linux Mint 22.1 and Ubuntu 22.04):
 
-It is easiest to do everything in the terminal, so begin by opening a Terminal window.
+The dependencies have wheels for x86-64 and ARM64 Linux with glibc 2.28 or newer. On ARM64, use the Linux `aarch64` installer from the [Miniconda archive](https://repo.anaconda.com/miniconda/) in step 2. Open a terminal to begin.
 
 1. Update your system:
 ```bash
