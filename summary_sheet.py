@@ -8,7 +8,7 @@ from scipy.spatial import ConvexHull
 import time as tempo
 import warnings
 
-from msd_parallel import main as msd_parallel_main
+from msd_parallel import TRACK_MSD_SLOPE, main as msd_parallel_main
 from msd_loglogfits import main as msd_loglogfits
 from helicity import compute_helicity_analysis
 from machine_learning import ml_analysis, XGBAbortException
@@ -307,7 +307,7 @@ def summary_sheet(arr_segments, df_all_calcs, unique_objects, twodim_mode, param
 
     summary_columns = [
         'Object ID', 'Category', 'Duration', 'Path Length', 'Final Euclidean', 'Max Euclidean',
-        'Overall Euclidean Median', 'Maximum MSD', 'Displacement Ratio', 'Outreach Ratio', 'Straightness',
+        'Overall Euclidean Median', 'Maximum MSD', TRACK_MSD_SLOPE, 'Displacement Ratio', 'Outreach Ratio', 'Straightness',
         'Median Turning Angle', 'Mean Velocity', 'Median Velocity', 'StDev Velocity', 'Mean Acceleration',
         'Median Acceleration', 'StDev Acceleration', 'Mean Absolute Acceleration',
         'Median Absolute Acceleration', 'StDev Absolute Acceleration'
@@ -323,7 +323,8 @@ def summary_sheet(arr_segments, df_all_calcs, unique_objects, twodim_mode, param
         messages.append("Calculating mean square displacements...")
     tic = tempo.time()
     tau = parameters["tau"]
-    df_msd = msd_parallel_main(arr_segments, unique_objects, tau)
+    df_msd = msd_parallel_main(arr_segments, unique_objects, tau, arrest_limit=parameters['arrest_limit'])
+    track_msd_slopes = pd.Series(df_msd.pop(TRACK_MSD_SLOPE).to_numpy(), index=df_msd['Object ID'])
     toc = tempo.time()
     with thread_lock:
         msg = " MSD calculations done in {:.0f} seconds.".format(int(round((toc - tic), 1)))
@@ -579,6 +580,7 @@ def summary_sheet(arr_segments, df_all_calcs, unique_objects, twodim_mode, param
         max_msd_dict[obj_val] = max_msd
 
     df_sum["Maximum MSD"] = df_sum["Object ID"].map(max_msd_dict)
+    df_sum[TRACK_MSD_SLOPE] = df_sum["Object ID"].map(track_msd_slopes)
 
     for col in summary_columns:
         if col not in df_sum.columns:

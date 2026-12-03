@@ -14,6 +14,8 @@ from html import escape
 from pathlib import Path
 from urllib.parse import quote
 
+from msd_parallel import TRACK_MSD_SLOPE
+
 colors = plotly.colors.qualitative.Plotly
 
 MEMORY_SAFETY_THRESHOLD = 0.75
@@ -500,11 +502,13 @@ def summary_figures(df, fit_stats, color_map=None):
     if color_map is None:
         color_map = get_category_color_map(categories)
 
-    if fit_stats is not None and 'Outreach Ratio' in columns:
-        outreach_idx = columns.index('Outreach Ratio')
-        columns.insert(outreach_idx + 1, 'MSD log-log fit slope')
-    elif fit_stats is not None:
-        columns.append('MSD log-log fit slope')
+    category_msd_slope = 'Category MSD Log-Log Slope'
+    msd_columns = [col for col in ('Maximum MSD', TRACK_MSD_SLOPE) if col in columns]
+    msd_start = min((columns.index(col) for col in msd_columns), default=len(columns))
+    columns = [col for col in columns if col not in msd_columns]
+    if fit_stats is not None:
+        msd_columns.append(category_msd_slope)
+    columns[msd_start:msd_start] = msd_columns
 
     n_plots = len(columns)
     subplot_titles = columns
@@ -518,7 +522,7 @@ def summary_figures(df, fit_stats, color_map=None):
     for i, col in enumerate(columns):
         row, col_idx = divmod(i, n_cols)
 
-        if col == 'MSD log-log fit slope' and fit_stats is not None:
+        if col == category_msd_slope:
             y_error_tops = []
 
             for cat in categories:
@@ -724,6 +728,8 @@ def embedding_figures(scores, axes, color_map=None):
                 scatter(
                     x=df_cat[x],
                     y=df_cat[y],
+                    text=df_cat['Object ID'].astype(str),
+                    hovertemplate='Object ID: %{text}<extra></extra>',
                     mode='markers',
                     marker=dict(color=color_map[str(cat)], size=4 if dense else 5, opacity=0.8),
                     name=f'Cat {cat}',
@@ -761,6 +767,8 @@ def embedding_figures(scores, axes, color_map=None):
             fig_3d.add_trace(
                 go.Scatter3d(
                     x=df_cat[x], y=df_cat[y], z=df_cat[z],
+                    text=df_cat['Object ID'].astype(str),
+                    hovertemplate='Object ID: %{text}<extra></extra>',
                     mode='markers',
                     marker=dict(color=color_map[str(cat)], size=6),
                     name=f'Cat {cat}',
@@ -789,6 +797,7 @@ def msd_graphs(df_msd, df_msd_loglogfits_long, color_map):
         fit_stats[str(cat)] = {
             'slope': metrics['Slope'], 'ci_low': metrics['Lower 95% CI'], 'ci_high': metrics['Upper 95% CI'],
             'r2': metrics['Fit R2'], 'max_tau': metrics['Fit Max. Tau'],
+            'intercept': metrics.get('Fit Intercept', np.nan),
         }
 
     tau_cols = df_msd.columns.drop(['Object ID', 'Category'])
@@ -823,18 +832,27 @@ def msd_graphs(df_msd, df_msd_loglogfits_long, color_map):
 
         stats = fit_stats.get(cat, {})
         slope = stats.get('slope', np.nan)
-        x_fit = [x[0], x[-1]]
-        y_fit = [y[0] + slope * (xi - x[0]) for xi in x_fit]
         max_tau = stats.get('max_tau', np.nan)
-        if not np.isfinite(max_tau):
-            max_tau = 10 ** x[-1]
-        fit_range = f'{int(round(10 ** x[0]))}–{int(round(max_tau))}'
         color = color_map.get(cat, 'blue')
-        overview.add_traces([
-            go.Scatter(x=x, y=y, mode='lines', name=f'Category {cat}', line=dict(color=color, width=3)),
-            go.Scatter(x=x_fit, y=y_fit, mode='lines', name=f'Linear fit (Cat {cat}, tau {fit_range})',
-                       line=dict(color=color, width=2, dash='dash')),
-        ])
+        overview.add_trace(go.Scatter(x=x, y=y, mode='lines', name=f'Category {cat}',
+                                      line=dict(color=color, width=3)))
+        fit_trace = None
+        if np.isfinite(slope) and np.isfinite(max_tau) and max_tau > 0:
+            log_max_tau = np.log10(max_tau)
+            within_fit = (x < log_max_tau) | np.isclose(x, log_max_tau)
+            fit_lags = x[within_fit]
+            if len(fit_lags) >= 2:
+                intercept = stats.get('intercept', np.nan)
+                if not np.isfinite(intercept):
+                    # Older workbooks report the slope and final lag, but lack the intercept.
+                    intercept = np.mean(y[within_fit] - slope * fit_lags)
+                endpoints = fit_lags[[0, -1]]
+                fit_y = slope * endpoints + intercept
+                fit_trace = dict(x=endpoints, y=fit_y, mode='lines')
+                fit_range = f'{round(10 ** endpoints[0]):d}–{round(10 ** endpoints[-1]):d}'
+                overview.add_trace(go.Scatter(**fit_trace, name=f'Linear fit (Cat {cat}, tau {fit_range})',
+                                              line=dict(color=color, width=2, dash='dash')))
+                y_range = [min(y_range[0], fit_y.min()), max(y_range[1], fit_y.max())]
 
         # Keep every positive MSD value, with a gap after each object's curve.
         mask = np.column_stack((present, np.ones(len(positions), dtype=bool)))
@@ -843,15 +861,15 @@ def msd_graphs(df_msd, df_msd_loglogfits_long, color_map):
         objects = df_msd['Object ID'].iloc[positions].to_numpy(dtype=np.int64)
         curve_ids = np.broadcast_to(objects[:, None], mask.shape)[mask]
         trace = go.Scattergl if len(curve_x) >= 10000 else go.Scatter
-        fig = go.Figure([
+        fig = go.Figure(
             trace(x=curve_x, y=curve_y, customdata=curve_ids, mode='lines', connectgaps=False,
                   line=dict(color='lightgrey', width=1), showlegend=False,
-                  hovertemplate='Object %{customdata}<br>log10(Tau): %{x}<br>log10(MSD): %{y}<extra></extra>'),
-            trace(x=x_fit, y=y_fit, mode='lines', line=dict(color='red', width=2, dash='dash'),
-                  name=f'Linear fit (tau {fit_range})', legendrank=2),
-            trace(x=x, y=y, mode='lines', line=dict(color='black', width=3),
-                  name='Mean log(MSD)', legendrank=1),
-        ])
+                  hovertemplate='Object %{customdata}<br>log10(Tau): %{x}<br>log10(MSD): %{y}<extra></extra>'))
+        if fit_trace is not None:
+            fig.add_trace(trace(**fit_trace, line=dict(color='red', width=2, dash='dash'),
+                                name=f'Linear fit (tau {fit_range})', legendrank=2))
+        fig.add_trace(trace(x=x, y=y, mode='lines', line=dict(color='black', width=3),
+                            name='Mean log(MSD)', legendrank=1))
         fig.add_annotation(
             xref='paper', yref='paper', x=0.05, y=0.95, showarrow=False, align='left',
             text=(f"Slope: {slope:.3f}<br>"
@@ -974,6 +992,8 @@ summary {{padding: 8px; background: #f3f3f3; cursor: pointer; font-weight: 600;}
 .figure-panel {{margin-bottom: 8px;}}
 .plot {{width: 100%; min-height: 450px;}}
 .plot-size {{display: flex; align-items: center; gap: 8px; padding: 8px;}}
+.plot-selection {{display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 0 8px 8px;}}
+.selected-ids {{margin: 0 8px 8px;}}
 .plot-viewport {{overflow-x: auto;}}
 .plot-viewport .plot {{margin-inline: auto; min-height: 0;}}
 </style></head><body>
@@ -984,7 +1004,11 @@ summary {{padding: 8px; background: #f3f3f3; cursor: pointer; font-weight: 600;}
             if resizable_biplots and index == 0:
                 report.write('<label class="plot-size">Plot size '
                              '<input type="range" min="50" max="200" step="10" value="100" disabled>'
-                             '<output>100%</output></label><div class="plot-viewport"><div class="plot"></div></div>')
+                             '<output>100%</output></label>'
+                             '<div class="plot-selection"><button type="button" disabled>Copy selected Object IDs</button>'
+                             '<span role="status">Use Lasso Select or Box Select in the plot toolbar.</span></div>'
+                             '<textarea class="selected-ids" aria-label="Selected Object IDs" rows="5" readonly hidden>'
+                             '</textarea><div class="plot-viewport"><div class="plot"></div></div>')
             else:
                 report.write('<div class="plot"></div>')
             report.write('<script type="application/json">')
@@ -992,6 +1016,50 @@ summary {{padding: 8px; background: #f3f3f3; cursor: pointer; font-weight: 600;}
             report.write('</script></details>\n')
         report.write('''<script>
 let webglAvailable;
+function enableSelectionCopy(panel, plot) {
+    const button = panel.querySelector('.plot-selection button');
+    const status = panel.querySelector('.plot-selection [role="status"]');
+    const fallback = panel.querySelector('.selected-ids');
+    let selected = [];
+
+    function updateSelection(event) {
+        const axes = event?.lassoPoints ?? event?.range ?? {};
+        const ids = new Set();
+        for (const point of event?.points ?? []) {
+            const trace = plot.data[point.curveNumber];
+            // Plotly also reports selections left on other biplots.
+            if (!((trace.xaxis ?? 'x') in axes) || !((trace.yaxis ?? 'y') in axes)) continue;
+            const id = trace.text?.[point.pointNumber];
+            if (id != null) ids.add(id);
+        }
+        selected = [...ids];
+        button.disabled = selected.length === 0;
+        fallback.hidden = true;
+        status.textContent = selected.length ? selected.length + ' selected' :
+            'Use Lasso Select or Box Select in the plot toolbar.';
+    }
+
+    plot.on('plotly_selected', updateSelection);
+    plot.on('plotly_deselect', () => updateSelection());
+    button.addEventListener('click', async () => {
+        const ids = selected;
+        const text = ids.join('\\n');
+        try {
+            await navigator.clipboard.writeText(text);
+            if (ids === selected) {
+                status.textContent = 'Copied ' + ids.length + (ids.length === 1 ? ' Object ID.' : ' Object IDs.');
+            }
+        } catch (error) {
+            if (ids !== selected) return;
+            fallback.value = text;
+            fallback.hidden = false;
+            fallback.focus();
+            fallback.select();
+            status.textContent = 'Copy the highlighted IDs with Ctrl+C or Cmd+C.';
+        }
+    });
+}
+
 async function renderPanel(panel) {
     if (!panel.open || panel.dataset.rendered) return;
     panel.dataset.rendered = 'true';
@@ -1011,9 +1079,12 @@ async function renderPanel(panel) {
                 }
             }
         }
-        await Plotly.newPlot(plot, figure.data, figure.layout, {responsive: true});
         const scale = panel.querySelector('.plot-size input');
+        const config = {responsive: true};
+        if (scale) config.displayModeBar = true;
+        await Plotly.newPlot(plot, figure.data, figure.layout, config);
         if (scale) {
+            enableSelectionCopy(panel, plot);
             const value = panel.querySelector('.plot-size output');
             const viewport = plot.parentElement;
             const baseHeight = figure.layout.height;

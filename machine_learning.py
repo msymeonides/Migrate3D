@@ -15,6 +15,7 @@ import time
 import xgboost.sklearn as xgb
 from xgboost import XGBClassifier
 
+from msd_parallel import TRACK_MSD_SLOPE
 from shared_state import messages, thread_lock, complete_progress_step
 
 
@@ -204,6 +205,23 @@ def scale_features(features, scaler):
     return pd.DataFrame(scaled, columns=features.columns, index=features.index)
 
 
+def fill_missing_msd_slope(train, test=None):
+    if TRACK_MSD_SLOPE not in train:
+        return train, test
+
+    observed_slopes = train[TRACK_MSD_SLOPE].dropna()
+    if observed_slopes.empty:
+        train = train.drop(columns=TRACK_MSD_SLOPE)
+        if test is not None:
+            test = test.drop(columns=TRACK_MSD_SLOPE)
+    else:
+        median = observed_slopes.median()
+        train = train.fillna({TRACK_MSD_SLOPE: median})
+        if test is not None:
+            test = test.fillna({TRACK_MSD_SLOPE: median})
+    return train, test
+
+
 def preprocess_features_with_variance_filter(df, writer=None, analysis_type=""):
     df_features = df.drop(['Object ID', 'Category'], axis=1)
     categories = df['Category']
@@ -229,7 +247,8 @@ def preprocess_features_with_variance_filter(df, writer=None, analysis_type=""):
 
     log_data = log_transform_features(df_features)
     log_data = log_data.replace([np.inf, -np.inf], np.nan)
-    log_data = log_data.dropna()
+    required_features = log_data.columns.drop(TRACK_MSD_SLOPE, errors='ignore')
+    log_data, _ = fill_missing_msd_slope(log_data.dropna(subset=required_features))
     categories = categories.loc[log_data.index]
     object_ids = object_ids.loc[log_data.index]
 
@@ -1002,8 +1021,8 @@ def umap_embedding(df_selected, df_processed, savefile):
 
 
 def preprocess_feature_split(train, test):
-    # The caller has already removed invalid rows using rules that do not depend on the dataset.
-    log_train = log_transform_features(train)
+    # Fit the slope imputation on the training tracks only.
+    log_train, log_test = fill_missing_msd_slope(log_transform_features(train), log_transform_features(test))
     scaler = StandardScaler().fit(log_train)
     scaled_train = scale_features(log_train, scaler)
     selected_train, _ = remove_near_zero_variance(scaled_train)
@@ -1011,7 +1030,7 @@ def preprocess_feature_split(train, test):
         return selected_train, test.iloc[:, :0]
     groups = detect_correlated_features(selected_train, correlation_threshold)
     train_features, _ = aggregate_correlated_features(selected_train, groups)
-    scaled_test = scale_features(log_transform_features(test), scaler)
+    scaled_test = scale_features(log_test, scaler)
     test_features, _ = aggregate_correlated_features(scaled_test, groups)
     return train_features, test_features
 

@@ -2,29 +2,37 @@ import multiprocessing as mp
 import numpy as np
 import pandas as pd
 
-window_size = 4     # Tunable parameter for bootstrapping window size
+window_size = 4     # Starting window for the log-log fit
 r2_thresh = 0.995   # Tunable parameter for R-squared minimum threshold
 n_boot = 1000       # Number of bootstrap iterations
 
 
-def find_best_linear_window(x, y):
-    n = len(x)
-    last_good_end = None
-    for end in range(window_size, n + 1):
-        x_win, y_win = x[0:end], y[0:end]
-        coeffs = np.polyfit(x_win, y_win, 1)
-        y_fit = np.polyval(coeffs, x_win)
-        ss_res = np.sum((y_win - y_fit) ** 2)
-        ss_tot = np.sum((y_win - np.mean(y_win)) ** 2)
-        r2 = 1 - (ss_res / ss_tot) if ss_tot > 0 else 0
-        if r2 >= r2_thresh:
-            last_good_end = end
-        else:
-            break
-    if last_good_end is not None:
-        return 0, last_good_end, None
-    else:
-        return 0, window_size, 0
+def fit_line(x, y):
+    y = np.asarray(y)
+    slope, intercept = np.polyfit(x, y, 1)
+    ss_res = np.sum((y - (slope * np.asarray(x) + intercept)) ** 2)
+    ss_tot = np.sum((y - np.mean(y)) ** 2)
+    r2 = 1 - (ss_res / ss_tot) if ss_tot > 0 else 0
+    return slope, intercept, r2
+
+
+def fit_loglog_prefix(points):
+    """Return slope, intercept, R² and final log lag of the initial linear range."""
+    x, y = [], []
+    last_fit = None
+    for log_lag, log_msd in points:
+        x.append(log_lag)
+        y.append(log_msd)
+        if len(x) < window_size:
+            continue
+        fit = (*fit_line(x, y), log_lag)
+        if fit[2] < r2_thresh:
+            return last_fit if last_fit is not None else fit
+        last_fit = fit
+
+    if 2 <= len(x) < window_size:
+        return (*fit_line(x, y), x[-1])
+    return last_fit
 
 def bootstrap_worker(task):
     cat_df, object_ids, n_iter = task
@@ -49,12 +57,7 @@ def bootstrap_worker(task):
         y_bs = mean_log_msd
         if len(x_bs) < window_size:
             continue
-        s, e, _ = find_best_linear_window(x_bs, y_bs)
-        x_fit_bs = x_bs[s:e]
-        y_fit_bs = y_bs[s:e]
-        if len(x_fit_bs) < 2:
-            continue
-        slope_bs, _ = np.polyfit(x_fit_bs, y_fit_bs, 1)
+        slope_bs, _, _, _ = fit_loglog_prefix(zip(x_bs, y_bs))
         slopes.append(slope_bs)
     return slopes
 
@@ -65,7 +68,7 @@ def main(df_msd):
     tau_cols = [col for col in df.columns if col not in id_cols]
     df_long = df.melt(id_vars=id_cols, value_vars=tau_cols, var_name='tau', value_name='msd')
     df_long['tau'] = df_long['tau'].astype(float)
-    df_long = df_long[(df_long['tau'] > 0) & (df_long['msd'] > 0)].copy()
+    df_long = df_long[(df_long['tau'] > 0) & (df_long['msd'] > 0) & np.isfinite(df_long['msd'])].copy()
     df_long['log_tau'] = np.log10(df_long['tau'])
     df_long['log_msd'] = np.log10(df_long['msd'])
 
@@ -81,8 +84,10 @@ def main(df_msd):
         object_ids = cat_df['Object ID'].unique()
         tasks.append((cat_df, object_ids, n_boot))
 
-    with mp.Pool(processes=n_workers) as pool:
-        results = pool.map(bootstrap_worker, tasks)
+    results = []
+    if tasks:
+        with mp.Pool(processes=n_workers) as pool:
+            results = pool.map(bootstrap_worker, tasks)
 
     for idx, category in enumerate(categories):
         cat_df = tasks[idx][0]
@@ -90,16 +95,8 @@ def main(df_msd):
         x = mean_log['log_tau'].values
         y = mean_log['log_msd'].values
 
-        start, end, _ = find_best_linear_window(x, y)
-        x_fit = x[start:end]
-        y_fit = y[start:end]
-        coeffs = np.polyfit(x_fit, y_fit, 1)
-        slope, intercept = coeffs
-
-        y_fit_pred = np.polyval(coeffs, x_fit)
-        ss_res = np.sum((y_fit - y_fit_pred) ** 2)
-        ss_tot = np.sum((y_fit - np.mean(y_fit)) ** 2)
-        r2 = 1 - (ss_res / ss_tot) if ss_tot > 0 else 0
+        fit = fit_loglog_prefix(zip(x, y))
+        slope, intercept, r2, log_max_tau = fit if fit is not None else (np.nan,) * 4
 
         slopes = results[idx]
         if slopes:
@@ -107,12 +104,12 @@ def main(df_msd):
         else:
             ci_low, ci_high = np.nan, np.nan
 
-        max_tau = 10 ** x_fit[-1]
-        fit_stats[category] = [slope, ci_low, ci_high, r2, max_tau]
+        max_tau = 10 ** log_max_tau
+        fit_stats[category] = [slope, ci_low, ci_high, r2, max_tau, intercept]
 
     df_msd_loglogfits = pd.DataFrame(
         {cat: fit_stats[cat] for cat in categories},
-        index=['Slope', 'Lower 95% CI', 'Upper 95% CI', 'Fit R2', 'Fit Max. Tau']
+        index=['Slope', 'Lower 95% CI', 'Upper 95% CI', 'Fit R2', 'Fit Max. Tau', 'Fit Intercept']
     )
 
     return df_msd_loglogfits
