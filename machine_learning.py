@@ -5,8 +5,9 @@ import pandas as pd
 from sklearn.decomposition import PCA
 from sklearn.feature_selection import VarianceThreshold
 from sklearn.metrics import accuracy_score, classification_report
-from sklearn.model_selection import train_test_split, RandomizedSearchCV, StratifiedKFold
+from sklearn.model_selection import KFold, train_test_split, RandomizedSearchCV, StratifiedKFold
 from sklearn.neighbors import NearestNeighbors
+from sklearn.neural_network import MLPRegressor
 from sklearn.preprocessing import StandardScaler, LabelEncoder
 import scikit_posthocs as sp
 from scipy import stats
@@ -1000,18 +1001,25 @@ def umap_embedding(df_selected, df_processed, savefile):
     return scores
 
 
-def fit_umap_split(train, test):
+def preprocess_feature_split(train, test):
     # The caller has already removed invalid rows using rules that do not depend on the dataset.
     log_train = log_transform_features(train)
     scaler = StandardScaler().fit(log_train)
     scaled_train = scale_features(log_train, scaler)
     selected_train, _ = remove_near_zero_variance(scaled_train)
     if selected_train.empty:
-        raise ValueError('No varying features in the UMAP training split.')
+        return selected_train, test.iloc[:, :0]
     groups = detect_correlated_features(selected_train, correlation_threshold)
     train_features, _ = aggregate_correlated_features(selected_train, groups)
     scaled_test = scale_features(log_transform_features(test), scaler)
     test_features, _ = aggregate_correlated_features(scaled_test, groups)
+    return train_features, test_features
+
+
+def fit_umap_split(train, test):
+    train_features, test_features = preprocess_feature_split(train, test)
+    if train_features.empty:
+        raise ValueError('No varying features in the UMAP training split.')
 
     model = make_umap(train_features)
     train_values = model.fit_transform(train_features)
@@ -1019,6 +1027,97 @@ def fit_umap_split(train, test):
     axes = [f'UMAP{i + 1}' for i in range(model.n_components)]
     return (pd.DataFrame(train_values, columns=axes, index=train.index),
             pd.DataFrame(test_values, columns=axes, index=test.index))
+
+
+def fit_autoencoder(values, n_components):
+    width = min(32, max(8, 2 * values.shape[1]))
+    model = MLPRegressor(
+        hidden_layer_sizes=(width, n_components, width),
+        activation='tanh',
+        solver='adam',
+        learning_rate_init=0.003,
+        max_iter=800,
+        random_state=random_seed,
+    )
+    return model.fit(values, values)
+
+
+def autoencoder_pca_comparison(raw_features, n_components):
+    ae_column, pca_column = 'Held-out autoencoder RMSE', 'Held-out PCA RMSE'
+    errors = pd.DataFrame(index=raw_features.index, columns=['Fold', ae_column, pca_column], dtype=float)
+    folds = []
+    splitter = KFold(n_splits=5, shuffle=True, random_state=random_seed)
+    for fold, (train_rows, test_rows) in enumerate(splitter.split(raw_features), 1):
+        train, test = preprocess_feature_split(raw_features.iloc[train_rows], raw_features.iloc[test_rows])
+        varying = train.columns[train.var(ddof=0) > np.finfo(float).eps]
+        test_index = raw_features.index[test_rows]
+        errors.loc[test_index, 'Fold'] = fold
+        details = {'Fold': fold, 'Training tracks': len(train_rows), 'Test tracks': len(test_rows),
+                   'Features': len(varying)}
+        if len(varying) < 2:
+            details['Status'] = 'Skipped: fewer than two varying features in training data'
+        else:
+            dimensions = min(n_components, len(varying) - 1)
+            x_train, x_test = train[varying].to_numpy(), test[varying].to_numpy()
+            ae = fit_autoencoder(x_train, dimensions)
+            pca_model = PCA(n_components=dimensions).fit(x_train)
+            pca_reconstruction = pca_model.inverse_transform(pca_model.transform(x_test))
+            ae_error = np.sqrt(np.mean((x_test - ae.predict(x_test)) ** 2, axis=1))
+            pca_error = np.sqrt(np.mean((x_test - pca_reconstruction) ** 2, axis=1))
+            errors.loc[test_index, [ae_column, pca_column]] = np.column_stack((ae_error, pca_error))
+            details.update({'Dimensions': dimensions, 'Training epochs': ae.n_iter_,
+                            'Mean autoencoder RMSE': ae_error.mean(),
+                            'Mean PCA RMSE': pca_error.mean()})
+        folds.append(details)
+    folds.append({'Fold': 'Overall', 'Test tracks': errors[ae_column].count(),
+                  'Mean autoencoder RMSE': errors[ae_column].mean(), 'Mean PCA RMSE': errors[pca_column].mean()})
+    return errors, pd.DataFrame(folds)
+
+
+def autoencoder_embedding(df_selected, df_processed, savefile):
+    varying = df_processed.columns[df_processed.var(ddof=0) > np.finfo(float).eps]
+    if len(df_processed) < 12 or len(varying) < 2:
+        with thread_lock:
+            messages.append('Autoencoder requires at least 12 usable tracks and two varying features.')
+        return None
+
+    n_components = min(4, len(varying) - 1)
+    values = df_processed[varying].to_numpy()
+    model = fit_autoencoder(values, n_components)
+    latent = values
+    for weights, intercept in zip(model.coefs_[:2], model.intercepts_[:2]):
+        latent = np.tanh(latent @ weights + intercept)
+    axes = [f'AE{i + 1}' for i in range(n_components)]
+    scores = embedding_scores(df_selected, df_processed.index, latent, axes)
+
+    residual = values - model.predict(values)
+    raw_features = df_selected.loc[df_processed.index].drop(columns=['Object ID', 'Category'])
+    errors, comparison = autoencoder_pca_comparison(raw_features, n_components)
+    track_errors = scores[['Object ID', 'Category']].join(errors.reset_index(drop=True))
+    track_errors['Full-fit autoencoder RMSE'] = np.sqrt(np.mean(residual ** 2, axis=1))
+    track_errors = track_errors.sort_values('Held-out autoencoder RMSE', ascending=False)
+    feature_errors = pd.DataFrame({
+        'Feature': varying,
+        'Full-fit MAE': np.mean(np.abs(residual), axis=0),
+        'Full-fit RMSE': np.sqrt(np.mean(residual ** 2, axis=0)),
+    }).sort_values('Full-fit RMSE', ascending=False)
+    settings = {
+        'Tracks': len(values), 'Input features': len(varying), 'Latent dimensions': n_components,
+        'Training epochs': model.n_iter_, 'Epoch limit': model.max_iter, 'Random seed': random_seed,
+        'Validation': 'Five-fold track-level CV with preprocessing fitted within each fold',
+        'Error units': 'Transformed and scaled summary features after correlated-feature aggregation',
+    }
+    with pd.ExcelWriter(f'{savefile}_Autoencoder.xlsx', engine='xlsxwriter') as writer:
+        scores.to_excel(writer, sheet_name='AE scores', index=False)
+        track_errors.to_excel(writer, sheet_name='Track reconstruction', index=False)
+        feature_errors.to_excel(writer, sheet_name='Feature reconstruction', index=False)
+        comparison.to_excel(writer, sheet_name='PCA comparison', index=False)
+        pd.DataFrame(settings.items(), columns=['Setting', 'Value']).to_excel(
+            writer, sheet_name='Autoencoder settings', index=False
+        )
+    with thread_lock:
+        messages.append(f'Autoencoder done with {n_components} latent dimensions.')
+    return scores
 
 
 def run_xgb_features(df, savefile, verbose, suffix):
@@ -1055,15 +1154,15 @@ def ml_analysis(df_sum, parameters, savefile):
     if not df_selected.empty:
         if verbose:
             with pd.ExcelWriter(f'{savefile}_PCA_Verbose.xlsx', engine='xlsxwriter') as writer:
-                processed, _, _, _ = preprocess_features_with_variance_filter(df_selected, writer, "PCA and UMAP")
+                processed, _, _, _ = preprocess_features_with_variance_filter(df_selected, writer, "Embedding")
         else:
-            processed, _, _, _ = preprocess_features_with_variance_filter(df_selected, None, "PCA and UMAP")
+            processed, _, _, _ = preprocess_features_with_variance_filter(df_selected, None, "Embedding")
 
-    df_pcscores = df_umap = None
+    df_pcscores = df_umap = df_autoencoder = None
     has_varying_features = not processed.empty and (processed.var(ddof=0) > np.finfo(float).eps).any()
     if not has_varying_features:
         with thread_lock:
-            messages.append("PCA and UMAP skipped: no varying features remain after preprocessing.")
+            messages.append("PCA, UMAP, and autoencoder skipped: no varying features remain after preprocessing.")
     else:
         with thread_lock:
             messages.append("Starting PCA...")
@@ -1075,6 +1174,12 @@ def ml_analysis(df_sum, parameters, savefile):
             messages.append("Starting UMAP...")
         df_umap = safe_ml_operation(umap_embedding, "UMAP", df_selected, processed, savefile)
     complete_progress_step("UMAP")
+
+    if has_varying_features:
+        with thread_lock:
+            messages.append("Starting autoencoder...")
+        df_autoencoder = safe_ml_operation(autoencoder_embedding, "Autoencoder", df_selected, processed, savefile)
+    complete_progress_step("Autoencoder")
 
     if parameters.get('infile_categories', True):
         valid_tracks = df_selected.loc[processed.index]
@@ -1099,4 +1204,4 @@ def ml_analysis(df_sum, parameters, savefile):
     with thread_lock:
         messages.append(f"Machine learning analysis done in {int(time.time() - tic)} seconds.")
         messages.append('')
-    return df_pcscores, df_umap
+    return df_pcscores, df_umap, df_autoencoder

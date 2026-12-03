@@ -1,14 +1,18 @@
 import math
 import multiprocessing as mp
-import gc
 import psutil
 import numpy as np
 import pandas as pd
 import plotly.colors
 import plotly.graph_objects as go
+from plotly.io import to_json
+from plotly.offline import get_plotlyjs_version
 from plotly.subplots import make_subplots
 from scipy.spatial import ConvexHull, QhullError
 from itertools import combinations
+from html import escape
+from pathlib import Path
+from urllib.parse import quote
 
 colors = plotly.colors.qualitative.Plotly
 
@@ -129,353 +133,106 @@ def process_object_track_batch(batch_args):
 
 
 def tracks_plots(df_segments, df_sum, save_file, twodim_mode, color_map=None):
-    if df_segments is None or df_segments.empty:
+    if df_segments is None or df_segments.empty or 'Object ID' not in df_segments or len(df_segments.columns) < 4:
         return None, None
 
-    df_segments = df_segments.copy()
-    df_sum = df_sum.copy() if df_sum is not None else None
-    if 'Object ID' not in df_segments.columns:
+    df = df_segments.assign(**{'Object ID': df_segments['Object ID'].astype(int)})
+    if df_sum is None or 'Category' not in df_sum:
+        df = df.assign(Category='0')
+    else:
+        labels = df_sum[['Object ID', 'Category']].astype({'Object ID': int, 'Category': str})
+        df = df.merge(labels, on='Object ID', how='inner')
+
+    coord_cols = list(df_segments.columns[2:4 if twodim_mode else 5])
+    n_axes = 2 if twodim_mode else 3
+    df = df.sort_values(['Object ID', df_segments.columns[1]])
+    tracks_by_category = {}
+    raw_min, raw_max = np.full(n_axes, np.inf), np.full(n_axes, -np.inf)
+    zero_min, zero_max = raw_min.copy(), raw_max.copy()
+
+    for obj_id, obj_data in df.groupby('Object ID', sort=False):
+        if len(obj_data) < 2:
+            continue
+        coords = obj_data[coord_cols].to_numpy(dtype=float)
+        if coords.shape[1] < n_axes:
+            coords = np.column_stack((coords, np.zeros(len(coords))))
+        category = str(obj_data['Category'].iloc[0])
+        tracks_by_category.setdefault(category, []).append({'id': int(obj_id), 'xyz': coords.T.tolist()})
+        if not twodim_mode:
+            lowest, highest = np.fmin.reduce(coords, axis=0), np.fmax.reduce(coords, axis=0)
+            raw_min, raw_max = np.fmin(raw_min, lowest), np.fmax(raw_max, highest)
+            zero_min = np.fmin(zero_min, lowest - coords[0])
+            zero_max = np.fmax(zero_max, highest - coords[0])
+
+    if not tracks_by_category:
         return None, None
-    if 'Category' not in df_sum.columns:
-        df_sum = pd.DataFrame({
-            'Object ID': df_segments['Object ID'].astype(int).unique(),
-            'Category': ['0'] * df_segments['Object ID'].nunique()
-        })
 
-    df_segments['Object ID'] = df_segments['Object ID'].astype(int)
-    df_sum['Object ID'] = df_sum['Object ID'].astype(int)
-    df_sum['Category'] = df_sum['Category'].astype(str)
-
-    df = df_segments.merge(df_sum[['Object ID', 'Category']], on='Object ID', how='inner')
-
-    coord_cols = df.columns.tolist()
-    x_col = coord_cols[2] if len(coord_cols) > 2 else None
-    y_col = coord_cols[3] if len(coord_cols) > 3 else None
-    z_col = coord_cols[4] if (not twodim_mode and len(coord_cols) > 4) else None
-
-    if x_col is None or y_col is None:
-        return None, None
-
-    time_col = df.columns[1] if len(coord_cols) > 1 else None
-    sort_cols = ['Category', 'Object ID'] + ([time_col] if time_col in df.columns else [])
-    df = df.sort_values(sort_cols)
-
-    categories = sorted(df['Category'].dropna().unique(), key=lambda x: str(x))
-    object_ids = sorted(df['Object ID'].unique())
-
+    categories = sorted(tracks_by_category)
     if color_map is None:
         color_map = get_category_color_map(categories)
-
-    traces_raw = []
-    traces_zeroed = []
-    object_metadata = []
-
-    x_all_raw, y_all_raw, z_all_raw = [], [], []
-    x_all_zeroed, y_all_zeroed, z_all_zeroed = [], [], []
-
-    for obj_id in object_ids:
-        obj_data = df[df['Object ID'] == obj_id]
-        if obj_data.empty:
-            continue
-
-        cat = obj_data.iloc[0]['Category']
-        cat_str = str(cat)
-        trace_color = color_map.get(cat_str, 'black')
-
-        gx = obj_data[x_col].astype(float).tolist()
-        gy = obj_data[y_col].astype(float).tolist()
-        if twodim_mode or z_col is None or z_col not in obj_data.columns:
-            gz = [0.0] * len(gx)
-        else:
-            gz = obj_data[z_col].astype(float).tolist()
-
-        if len(gx) < 2:
-            continue
-
-        x_all_raw.extend(gx)
-        y_all_raw.extend(gy)
-        z_all_raw.extend(gz)
-
-        if twodim_mode:
-            traces_raw.append(dict(
-                type='scatter', mode='lines',
-                x=gx, y=gy,
-                line=dict(color=trace_color, width=2),
-                name=f'Obj {obj_id} (Cat {cat_str})',
-                legendgroup=f'obj{obj_id}',
-                showlegend=False,
-                hoverinfo='skip',
-                visible=True,
-                customdata=[obj_id, cat_str]
-            ))
-        else:
-            traces_raw.append(dict(
-                type='scatter3d', mode='lines',
-                x=gx, y=gy, z=gz,
-                line=dict(color=trace_color, width=2),
-                name=f'Obj {obj_id} (Cat {cat_str})',
-                legendgroup=f'obj{obj_id}',
-                showlegend=False,
-                hoverinfo='skip',
-                visible=True,
-                customdata=[obj_id, cat_str]
-            ))
-
-        if len(gx) > 0:
-            x0, y0, z0 = gx[0], gy[0], gz[0]
-            gx_z = [v - x0 for v in gx]
-            gy_z = [v - y0 for v in gy]
-            gz_z = [v - z0 for v in gz]
-        else:
-            gx_z, gy_z, gz_z = gx, gy, gz
-
-        x_all_zeroed.extend(gx_z)
-        y_all_zeroed.extend(gy_z)
-        z_all_zeroed.extend(gz_z)
-
-        if twodim_mode:
-            traces_zeroed.append(dict(
-                type='scatter', mode='lines',
-                x=gx_z, y=gy_z,
-                line=dict(color=trace_color, width=2),
-                name=f'Obj {obj_id} (Cat {cat_str})',
-                legendgroup=f'obj{obj_id}',
-                showlegend=False,
-                hoverinfo='skip',
-                visible=True,
-                customdata=[obj_id, cat_str]
-            ))
-        else:
-            traces_zeroed.append(dict(
-                type='scatter3d', mode='lines',
-                x=gx_z, y=gy_z, z=gz_z,
-                line=dict(color=trace_color, width=2),
-                name=f'Obj {obj_id} (Cat {cat_str})',
-                legendgroup=f'obj{obj_id}',
-                showlegend=False,
-                hoverinfo='skip',
-                visible=True,
-                customdata=[obj_id, cat_str]
-            ))
-
-        raw_trace_idx = len(traces_raw) - 1
-        zeroed_trace_idx = len(traces_zeroed) - 1
-        object_metadata.append({
-            'obj_id': int(obj_id),
-            'category': cat_str,
-            'raw_trace_index': raw_trace_idx,
-            'zeroed_trace_index': zeroed_trace_idx
-        })
-
-    if not traces_raw or not traces_zeroed:
-        return None, None
-
-    x_min_r, x_max_r = float(np.min(x_all_raw)), float(np.max(x_all_raw))
-    y_min_r, y_max_r = float(np.min(y_all_raw)), float(np.max(y_all_raw))
-    z_min_r, z_max_r = float(np.min(z_all_raw)), float(np.max(z_all_raw))
-    range_r = max(x_max_r - x_min_r, y_max_r - y_min_r, z_max_r - z_min_r) or 1.0
-    x_center_r = (x_max_r + x_min_r) / 2.0
-    y_center_r = (y_max_r + y_min_r) / 2.0
-    z_center_r = (z_max_r + z_min_r) / 2.0
-
-    x_min_z, x_max_z = float(np.min(x_all_zeroed)), float(np.max(x_all_zeroed))
-    y_min_z, y_max_z = float(np.min(y_all_zeroed)), float(np.max(y_all_zeroed))
-    z_min_z, z_max_z = float(np.min(z_all_zeroed)), float(np.max(z_all_zeroed))
-    range_z = max(x_max_z - x_min_z, y_max_z - y_min_z, z_max_z - z_min_z) or 1.0
-    x_center_z = (x_max_z + x_min_z) / 2.0
-    y_center_z = (y_max_z + y_min_z) / 2.0
-    z_center_z = (z_max_z + z_min_z) / 2.0
-
-    from plotly.subplots import make_subplots
-
-    if twodim_mode:
-        subplot_specs = [[{'type': 'xy'}, {'type': 'xy'}]]
-        subplot_titles = ('Raw Tracks', 'Zeroed Tracks')
-    else:
-        subplot_specs = [[{'type': 'scatter3d'}, {'type': 'scatter3d'}]]
-        subplot_titles = ('Raw Tracks', 'Zeroed Tracks')
-
-    fig = make_subplots(
-        rows=1, cols=2,
-        subplot_titles=subplot_titles,
-        specs=subplot_specs,
-        horizontal_spacing=0.05
-    )
-
-    if twodim_mode:
-        for trace in traces_raw:
-            fig.add_trace(trace, row=1, col=1)
-        for trace in traces_zeroed:
-            fig.add_trace(trace, row=1, col=2)
-    else:
-        for trace in traces_raw:
-            fig.add_trace(dict(trace, scene='scene'), row=1, col=1)
-        for trace in traces_zeroed:
-            fig.add_trace(dict(trace, scene='scene2'), row=1, col=2)
-
-    if twodim_mode:
-        fig.update_layout(
-            title='',
-            showlegend=False,
-            margin=dict(l=0, r=0, t=40, b=0),
-            paper_bgcolor='white',
-            plot_bgcolor='white',
-            uirevision='keep',
-        )
-        fig.update_xaxes(title='X', showgrid=True, zeroline=True, row=1, col=1)
-        fig.update_yaxes(title='Y', showgrid=True, zeroline=True, row=1, col=1)
-        fig.update_xaxes(title='X', showgrid=True, zeroline=True, row=1, col=2)
-        fig.update_yaxes(title='Y', showgrid=True, zeroline=True, row=1, col=2)
-    else:
-        fig.update_layout(
-            title='',
-            showlegend=False,
-            margin=dict(l=0, r=0, t=40, b=0),
-            paper_bgcolor='white',
-            plot_bgcolor='white',
-            uirevision='keep',
-            scene=dict(
-                xaxis=dict(title='X', range=[x_center_r - range_r / 2, x_center_r + range_r / 2]),
-                yaxis=dict(title='Y', range=[y_center_r - range_r / 2, y_center_r + range_r / 2]),
-                zaxis=dict(title='Z', range=[z_center_r - range_r / 2, z_center_r + range_r / 2]),
-                aspectmode='cube'
-            ),
-            scene2=dict(
-                xaxis=dict(title='X', range=[x_center_z - range_z / 2, x_center_z + range_z / 2]),
-                yaxis=dict(title='Y', range=[y_center_z - range_z / 2, y_center_z + range_z / 2]),
-                zaxis=dict(title='Z', range=[z_center_z - range_z / 2, z_center_z + range_z / 2]),
-                aspectmode='cube'
-            )
-        )
-
-    if twodim_mode:
-        traces_raw_with_scene = []
-        for trace in traces_raw:
-            t = dict(trace)
-            t['xaxis'] = 'x'
-            t['yaxis'] = 'y'
-            traces_raw_with_scene.append(t)
-
-        traces_zeroed_with_scene = []
-        for trace in traces_zeroed:
-            t = dict(trace)
-            t['xaxis'] = 'x2'
-            t['yaxis'] = 'y2'
-            traces_zeroed_with_scene.append(t)
-    else:
-        traces_raw_with_scene = []
-        for trace in traces_raw:
-            t = dict(trace)
-            t['scene'] = 'scene'
-            traces_raw_with_scene.append(t)
-
-        traces_zeroed_with_scene = []
-        for trace in traces_zeroed:
-            t = dict(trace)
-            t['scene'] = 'scene2'
-            traces_zeroed_with_scene.append(t)
-
     data_dict = {
-        'traces_raw': traces_raw_with_scene,
-        'traces_zeroed': traces_zeroed_with_scene,
-        'metadata': object_metadata,
-        'categories': [str(c) for c in categories],
-        'color_map': {str(k): v for k, v in color_map.items()},
-        'total_traces_count': len(traces_raw) + len(traces_zeroed),
-        'is_2d': twodim_mode
+        'groups': [{'category': cat, 'color': color_map.get(cat, 'black'), 'tracks': tracks_by_category[cat]}
+                   for cat in categories],
+        'is_2d': twodim_mode,
     }
 
-    data_json = json_dumps_safe(data_dict)
+    plot_type = 'xy' if twodim_mode else 'scene'
+    fig = make_subplots(rows=1, cols=2, subplot_titles=('Raw Tracks', 'Zeroed Tracks'),
+                        specs=[[{'type': plot_type}, {'type': plot_type}]], horizontal_spacing=0.05)
+    fig.update_layout(showlegend=False, margin=dict(l=0, r=0, t=40, b=0), paper_bgcolor='white',
+                      plot_bgcolor='white', uirevision='keep')
+    if twodim_mode:
+        fig.update_xaxes(title='X', showgrid=True, zeroline=True)
+        fig.update_yaxes(title='Y', showgrid=True, zeroline=True)
+    else:
+        for name, low, high in [('scene', raw_min, raw_max), ('scene2', zero_min, zero_max)]:
+            finite = np.isfinite(low) & np.isfinite(high)
+            low, high = np.where(finite, low, 0), np.where(finite, high, 0)
+            half_span = (float(np.max(high - low)) or 1.0) / 2.0
+            centers = (low + high) / 2.0
+            axes = {
+                f'{label.lower()}axis': dict(title=label, range=[center - half_span, center + half_span])
+                for label, center in zip('XYZ', centers)
+            }
+            fig.update_layout({name: dict(aspectmode='cube', **axes)})
+
+    data_json = json_dumps_safe(data_dict).replace('</', '<\\/')
     layout_json = json_dumps_safe(fig.to_dict()['layout'])
-
-    data_size_mb = len(data_json) / (1024 * 1024)
-    use_external_js = data_size_mb > 10.0
-
     external_js_file = None
-    if use_external_js:
+    if len(data_json) > 10 * 1024 * 1024:
         external_js_file = f'{save_file}_Figures_Tracks_data.js'
-
-    cats_html = ''.join([
-        f'<label class="filter-item"><input type="checkbox" class="cat-checkbox" data-category="{cat}" checked /> Cat {cat}</label>'
-        for cat in categories
-    ])
-
-    objs_by_cat = {}
-    for meta in object_metadata:
-        cat = meta['category']
-        if cat not in objs_by_cat:
-            objs_by_cat[cat] = []
-        objs_by_cat[cat].append(meta['obj_id'])
-
-    for cat in objs_by_cat:
-        objs_by_cat[cat].sort()
-
-    objs_html_parts = []
-    for cat in categories:
-        cat_str = str(cat)
-        if cat_str in objs_by_cat:
-            obj_ids = objs_by_cat[cat_str]
-            cat_color = color_map.get(cat_str, '#cccccc')
-            objs_html_parts.append(f'''
-            <div class="category-filter-group" data-category="{cat_str}" style="background-color: {cat_color}33; border-left: 4px solid {cat_color};">
-                <div class="category-header">
-                    <label class="category-checkbox-label">
-                        <input type="checkbox" class="category-master-checkbox" data-category="{cat_str}" checked />
-                        <strong>Category {cat} ({len(obj_ids)} objects)</strong>
-                    </label>
-                    <button class="toggle-btn" onclick="toggleCategoryObjects('{cat_str}')">▼</button>
-                </div>
-                <div class="objects-container" id="objects-{cat_str}">
-                    <div class="search-container">
-                        <input type="text" class="object-search" placeholder="Search objects in Cat {cat}..." 
-                               onkeyup="filterObjects('{cat_str}', this.value)" />
-                    </div>
-                    <div class="object-controls">
-                        <button class="mini-btn" onclick="selectAllInCategory('{cat_str}')">All</button>
-                        <button class="mini-btn" onclick="selectNoneInCategory('{cat_str}')">None</button>
-                        <button class="mini-btn" onclick="invertInCategory('{cat_str}')">Invert</button>
-                    </div>
-                    <div class="objects-list" id="objects-list-{cat_str}">
-            ''')
-
-            for obj_id in obj_ids:
-                objs_html_parts.append(f'''
-                        <label class="object-item" data-object-id="{obj_id}">
-                            <input type="checkbox" class="obj-checkbox" data-object="{obj_id}" 
-                                   data-category="{cat_str}" checked />
-                            Object {obj_id}
-                        </label>
-                ''')
-
-            objs_html_parts.append('''
-                    </div>
-                </div>
-            </div>
-            ''')
-
-    objs_html = ''.join(objs_html_parts)
-
-    try:
-        import plotly.io as _pio
-        inline_plotly_js = _pio.get_plotlyjs()
-    except Exception:
-        inline_plotly_js = None
-    inline_js_json = json_dumps_safe(inline_plotly_js) if inline_plotly_js else 'null'
-
-    if use_external_js:
-        data_load_script = f'<script src="{external_js_file}"></script>'
-        data_access = 'window.TRACK_DATA'
+        data_load_script = f'<script src="{quote(Path(external_js_file).name)}"></script>'
     else:
         data_load_script = f'<script>window.TRACK_DATA = {data_json};</script>'
-        data_access = 'window.TRACK_DATA'
 
+    objs_html = ''.join(f'''
+      <div class="category-filter-group" style="background-color: {group['color']}33; border-left: 4px solid {group['color']};">
+        <div class="category-header">
+          <label class="category-checkbox-label">
+            <input type="checkbox" class="category-master-checkbox" checked />
+            <strong>Category {escape(group['category'])} ({len(group['tracks'])} objects)</strong>
+          </label>
+          <button class="toggle-btn" aria-label="Show objects in category {escape(group['category'])}" aria-expanded="false">▼</button>
+        </div>
+        <div class="objects-container" hidden>
+          <div class="search-container"><input type="text" class="object-search" placeholder="Search by object ID" /></div>
+          <div class="object-controls">
+            <button class="mini-btn" data-selection="all">All</button>
+            <button class="mini-btn" data-selection="none">None</button>
+            <button class="mini-btn" data-selection="invert">Invert</button>
+          </div>
+          <div class="objects-list"></div>
+        </div>
+      </div>''' for group in data_dict['groups'])
+
+    title = escape(save_file)
     html = f"""
 <!DOCTYPE html>
 <html>
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>{save_file} Tracks</title>
+  <title>{title} Tracks</title>
   <script src="https://cdn.plot.ly/plotly-2.30.1.min.js" charset="utf-8"></script>
   <style>
     body {{ margin: 0; padding: 0; background: white; font-family: sans-serif; display: flex; flex-direction: column; height: 100vh; }}
@@ -487,15 +244,11 @@ def tracks_plots(df_segments, df_sum, save_file, twodim_mode, color_map=None):
     .section-title {{ font-weight: bold; margin-bottom: 6px; color: #333; }}
     .btn {{ margin-right: 8px; padding: 6px 12px; border: 1px solid #bbb; border-radius: 4px; background: #eee; cursor: pointer; font-size: 13px; }}
     .btn:hover {{ background: #ddd; }}
-    .filters {{ display: flex; flex-wrap: wrap; gap: 6px; }}
-    .filter-item {{ padding: 4px 8px; border: 1px solid #ccc; border-radius: 3px; font-size: 13px; white-space: nowrap; }}
-    .filter-item-small {{ padding: 2px 6px; border: 1px solid #ddd; border-radius: 3px; font-size: 11px; margin-right: 4px; }}
-    .obj-group {{ margin: 4px 0; }}
     .category-filter-group {{ margin-bottom: 12px; padding: 8px; border: 1px solid #ddd; border-radius: 4px; display: inline-block; min-width: fit-content; max-width: 100%; }}
     .category-header {{ display: flex; justify-content: space-between; align-items: center; }}
     .category-checkbox-label {{ margin: 0; font-weight: bold; white-space: nowrap; }}
     .toggle-btn {{ background: #4CAF50; color: white; border: none; border-radius: 4px; padding: 4px 8px; cursor: pointer; flex-shrink: 0; margin-left: 8px; }}
-    .objects-container {{ margin-top: 8px; display: none; }}
+    .objects-container {{ margin-top: 8px; }}
     .search-container {{ margin-bottom: 8px; }}
     .object-search {{ width: calc(100% - 16px); max-width: 100%; padding: 8px; border: 1px solid #ccc; border-radius: 4px; box-sizing: border-box; }}
     .object-controls {{ margin-bottom: 8px; }}
@@ -503,6 +256,7 @@ def tracks_plots(df_segments, df_sum, save_file, twodim_mode, color_map=None):
     .mini-btn:hover {{ background: #ddd; }}
     .objects-list {{ max-height: 150px; overflow-y: auto; }}
     .object-item {{ display: flex; align-items: center; padding: 4px 0; }}
+    .object-item[hidden] {{ display: none; }}
     .object-item input {{ margin-right: 8px; }}
   </style>
 </head>
@@ -510,10 +264,10 @@ def tracks_plots(df_segments, df_sum, save_file, twodim_mode, color_map=None):
   <div id="controls">
     <div class="section">
       <div class="section-title">Filter by Category or Object</div>
-      <div>
-        <button class="btn" onclick="selectAllObjects()">Select All</button>
-        <button class="btn" onclick="selectNoneObjects()">Select None</button>
-        <button class="btn" onclick="invertObjects()">Invert</button>
+      <div id="global-selection">
+        <button class="btn" data-selection="all">Select All</button>
+        <button class="btn" data-selection="none">Select None</button>
+        <button class="btn" data-selection="invert">Invert</button>
       </div>
       <div style="margin-top: 8px; max-height: none; overflow-y: visible;">{objs_html}</div>
     </div>
@@ -523,292 +277,202 @@ def tracks_plots(df_segments, df_sum, save_file, twodim_mode, color_map=None):
 
   <div id="plot"></div>
 
-  <script id="plotly-inline-js" type="application/json">{inline_js_json}</script>
   {data_load_script}
 
   <script>
-    let plotReady = false;
+    const data = window.TRACK_DATA;
+    const plot = document.getElementById('plot');
+    const controls = document.getElementById('controls');
+    const resizer = document.getElementById('resizer');
     const layout = {layout_json};
     const config = {{responsive: true, displaylogo: false, scrollZoom: true}};
+    let plotReady = false;
+    let resizing = false;
 
-    // Resizer functionality
-    let isResizing = false;
-    const resizer = document.getElementById('resizer');
-    const controls = document.getElementById('controls');
-    const plot = document.getElementById('plot');
-
-    resizer.addEventListener('mousedown', function(e) {{
-      isResizing = true;
+    resizer.addEventListener('mousedown', () => {{
+      resizing = true;
       document.body.style.cursor = 'ns-resize';
       document.body.style.userSelect = 'none';
     }});
-
-    document.addEventListener('mousemove', function(e) {{
-      if (!isResizing) return;
-
-      const containerHeight = window.innerHeight;
-      const newControlsHeight = e.clientY;
-
-      // Set minimum and maximum heights
-      if (newControlsHeight > 100 && newControlsHeight < containerHeight - 300) {{
-        controls.style.height = newControlsHeight + 'px';
-        controls.style.maxHeight = newControlsHeight + 'px';
+    document.addEventListener('mousemove', event => {{
+      if (resizing && event.clientY > 100 && event.clientY < window.innerHeight - 300) {{
+        controls.style.height = controls.style.maxHeight = event.clientY + 'px';
       }}
     }});
-
-    document.addEventListener('mouseup', function(e) {{
-      if (isResizing) {{
-        isResizing = false;
-        document.body.style.cursor = 'default';
-        document.body.style.userSelect = 'auto';
-        // Trigger Plotly to resize to fit new container
-        if (plotReady) {{
-          Plotly.Plots.resize('plot');
-        }}
-      }}
+    document.addEventListener('mouseup', () => {{
+      if (!resizing) return;
+      resizing = false;
+      document.body.style.cursor = '';
+      document.body.style.userSelect = '';
+      if (plotReady) Plotly.Plots.resize(plot);
     }});
 
-    function ensurePlotlyAndRender() {{
-      function render() {{
-        try {{
-          const data = {data_access};
-          if (!data || !data.traces_raw || !data.traces_zeroed) {{
-            console.error('Track data not loaded');
-            return;
-          }}
-
-          console.log('Rendering with', data.traces_raw.length, 'raw traces and', data.traces_zeroed.length, 'zeroed traces');
-
-          // Use requestAnimationFrame for better performance
-          requestAnimationFrame(() => {{
-            // Combine traces for both subplots
-            const allTraces = [...data.traces_zeroed, ...data.traces_raw];
-
-            // Enable WebGL for better performance (only for 3D mode)
-            if (!data.is_2d) {{
-              layout.scene = layout.scene || {{}};
-              layout.scene.camera = layout.scene.camera || {{}};
-              layout.scene2 = layout.scene2 || {{}};
-              layout.scene2.camera = layout.scene2.camera || {{}};
-            }}
-
-            Plotly.newPlot('plot', allTraces, layout, config).then(() => {{
-              plotReady = true;
-              console.log('Plot ready with', allTraces.length, 'total traces');
-            }}).catch(e => {{
-              console.error('Plot creation error:', e);
-            }});
-          }});
-        }} catch (e) {{
-          console.error('Plotly render error:', e);
-          document.getElementById('plot').innerHTML = '<div style="padding:12px;color:#900">Render error: ' + (e.message || e) + '</div>';
-        }}
-      }}
-
-      if (window.Plotly && window.TRACK_DATA) return render();
-
-      // Wait for both Plotly and data with timeout
-      let waited = 0;
-      const step = 50;
-      const maxWait = 5000;
-      const intv = setInterval(() => {{
-        waited += step;
-        if (window.Plotly && window.TRACK_DATA) {{
-          clearInterval(intv);
-          render();
-        }} else if (waited >= maxWait) {{
-          clearInterval(intv);
-          console.error('Timeout waiting for Plotly or data');
-        }}
-      }}, step);
+    if (!data || !window.Plotly) {{
+      plot.textContent = 'The track data or Plotly library could not be loaded.';
+    }} else {{
+      initializeTracks();
     }}
 
-    if (document.readyState !== 'loading') ensurePlotlyAndRender();
-    else document.addEventListener('DOMContentLoaded', ensurePlotlyAndRender);
+    function initializeTracks() {{
+      const groups = data.groups;
+      const keys = data.is_2d ? ['x', 'y'] : ['x', 'y', 'z'];
+      const dirty = new Set();
+      let updating = false;
 
-    // Set uniform width for category boxes based on longest category name
-    window.addEventListener('load', function() {{
-      const categoryGroups = document.querySelectorAll('.category-filter-group');
-      let maxWidth = 0;
-      
-      // First pass: measure all category boxes to find the maximum width
-      categoryGroups.forEach(group => {{
-        const currentWidth = group.offsetWidth;
-        if (currentWidth > maxWidth) {{
-          maxWidth = currentWidth;
+      function coordinates(group) {{
+        const raw = {{x: [], y: []}}, zeroed = {{x: [], y: []}};
+        if (!data.is_2d) {{
+          raw.z = [];
+          zeroed.z = [];
         }}
-      }});
-      
-      // Second pass: apply the maximum width to all boxes
-      if (maxWidth > 0) {{
-        categoryGroups.forEach(group => {{
-          group.style.width = maxWidth + 'px';
-          group.style.minWidth = maxWidth + 'px';
+        for (const track of group.tracks) {{
+          if (!track.selected) continue;
+          track.xyz.forEach((column, i) => {{
+            const key = keys[i];
+            const origin = column[0];
+            for (const value of column) {{
+              raw[key].push(value);
+              zeroed[key].push(value - origin);
+            }}
+            // Gaps keep separate tracks from being joined inside a category trace.
+            raw[key].push(null);
+            zeroed[key].push(null);
+          }});
+        }}
+        return [raw, zeroed];
+      }}
+
+      function queueUpdate() {{
+        if (!plotReady || updating || !dirty.size) return;
+        updating = true;
+        requestAnimationFrame(async () => {{
+          const indices = [];
+          const update = {{x: [], y: []}};
+          if (!data.is_2d) update.z = [];
+          for (const index of dirty) {{
+            const pair = coordinates(groups[index]);
+            pair.forEach((coords, j) => {{
+              indices.push(index * 2 + j);
+              for (const key of Object.keys(update)) update[key].push(coords[key]);
+            }});
+          }}
+          dirty.clear();
+          try {{
+            await Plotly.restyle(plot, update, indices);
+          }} catch (error) {{
+            console.error('Could not update the track plot', error);
+          }} finally {{
+            updating = false;
+            queueUpdate();
+          }}
         }});
       }}
-    }});
 
-    function updateVisibilityByObject() {{
-      if (!plotReady || !window.TRACK_DATA) return;
-
-      const data = window.TRACK_DATA;
-      const selectedObjs = new Set();
-      document.querySelectorAll('.obj-checkbox:checked').forEach(cb => {{
-        selectedObjs.add(parseInt(cb.getAttribute('data-object')));
-      }});
-
-      console.log('Selected objects:', Array.from(selectedObjs));
-
-      // Create visibility array based on metadata
-      const visibility = [];
-
-      // Raw traces first (same order as traces_raw)
-      data.metadata.forEach(meta => {{
-        const visible = selectedObjs.has(meta.obj_id);
-        visibility.push(visible);
-      }});
-
-      // Zeroed traces second (same order as traces_zeroed)
-      data.metadata.forEach(meta => {{
-        const visible = selectedObjs.has(meta.obj_id);
-        visibility.push(visible);
-      }});
-
-      console.log('Visibility array length:', visibility.length, 'Expected:', data.total_traces_count);
-
-      Plotly.restyle('plot', {{visible: visibility}});
-    }}
-
-    // Object controls with improved functionality
-    document.addEventListener('change', function(e) {{
-      if (e.target && e.target.classList.contains('obj-checkbox')) {{
-        updateVisibilityByObject();
-      }} else if (e.target && e.target.classList.contains('category-master-checkbox')) {{
-        // Handle category master checkbox - toggle all objects in that category
-        const category = e.target.getAttribute('data-category');
-        const isChecked = e.target.checked;
-        const objCheckboxes = document.querySelectorAll(`#objects-list-${{category}} .obj-checkbox`);
-        objCheckboxes.forEach(cb => cb.checked = isChecked);
-        updateVisibilityByObject();
+      function syncMaster(group) {{
+        const selected = group.tracks.filter(track => track.selected).length;
+        group.master.checked = selected === group.tracks.length;
+        group.master.indeterminate = selected > 0 && selected < group.tracks.length;
       }}
-    }});
 
-
-    function selectAllObjects() {{
-      document.querySelectorAll('.obj-checkbox').forEach(cb => cb.checked = true);
-      document.querySelectorAll('.category-master-checkbox').forEach(cb => cb.checked = true);
-      updateVisibilityByObject();
-    }}
-
-    function selectNoneObjects() {{
-      document.querySelectorAll('.obj-checkbox').forEach(cb => cb.checked = false);
-      document.querySelectorAll('.category-master-checkbox').forEach(cb => cb.checked = false);
-      updateVisibilityByObject();
-    }}
-
-    function invertObjects() {{
-      document.querySelectorAll('.obj-checkbox').forEach(cb => cb.checked = !cb.checked);
-      // Update category master checkboxes based on their objects
-      document.querySelectorAll('.category-master-checkbox').forEach(masterCb => {{
-        const category = masterCb.getAttribute('data-category');
-        const objCheckboxes = document.querySelectorAll(`#objects-list-${{category}} .obj-checkbox`);
-        const checkedCount = Array.from(objCheckboxes).filter(cb => cb.checked).length;
-        masterCb.checked = checkedCount > 0;
-        masterCb.indeterminate = checkedCount > 0 && checkedCount < objCheckboxes.length;
-      }});
-      updateVisibilityByObject();
-    }}
-
-    // Object filtering functions
-    function toggleCategoryObjects(category) {{
-      const container = document.getElementById('objects-' + category);
-      const toggleBtn = event.target;
-      if (container.style.display === 'none' || container.style.display === '') {{
-        container.style.display = 'block';
-        toggleBtn.textContent = '▲';
-      }} else {{
-        container.style.display = 'none';
-        toggleBtn.textContent = '▼';
-      }}
-    }}
-
-    function filterObjects(category, searchTerm) {{
-      const items = document.querySelectorAll(`#objects-list-${{category}} .object-item`);
-      items.forEach(item => {{
-        const text = item.textContent || item.innerText || '';
-        const isVisible = text.toLowerCase().includes(searchTerm.toLowerCase());
-        item.style.display = isVisible ? 'flex' : 'none';
-      }});
-    }}
-
-    function selectAllInCategory(category) {{
-      const checkboxes = document.querySelectorAll(`#objects-list-${{category}} .obj-checkbox`);
-      checkboxes.forEach(cb => cb.checked = true);
-      const masterCb = document.querySelector(`.category-master-checkbox[data-category="${{category}}"]`);
-      if (masterCb) {{
-        masterCb.checked = true;
-        masterCb.indeterminate = false;
-      }}
-      updateVisibilityByObject();
-    }}
-
-    function selectNoneInCategory(category) {{
-      const checkboxes = document.querySelectorAll(`#objects-list-${{category}} .obj-checkbox`);
-      checkboxes.forEach(cb => cb.checked = false);
-      const masterCb = document.querySelector(`.category-master-checkbox[data-category="${{category}}"]`);
-      if (masterCb) {{
-        masterCb.checked = false;
-        masterCb.indeterminate = false;
-      }}
-      updateVisibilityByObject();
-    }}
-
-    function invertInCategory(category) {{
-      const checkboxes = document.querySelectorAll(`#objects-list-${{category}} .obj-checkbox`);
-      checkboxes.forEach(cb => cb.checked = !cb.checked);
-
-      // Update master checkbox state
-      const masterCb = document.querySelector(`.category-master-checkbox[data-category="${{category}}"]`);
-      if (masterCb) {{
-        const checkedCount = Array.from(checkboxes).filter(cb => cb.checked).length;
-        masterCb.checked = checkedCount > 0;
-        masterCb.indeterminate = checkedCount > 0 && checkedCount < checkboxes.length;
-      }}
-      updateVisibilityByObject();
-    }}
-
-    // Update master checkbox states when individual objects change
-    document.addEventListener('change', function(e) {{
-      if (e.target && e.target.classList.contains('obj-checkbox')) {{
-        const category = e.target.getAttribute('data-category');
-        const masterCb = document.querySelector(`.category-master-checkbox[data-category="${{category}}"]`);
-        if (masterCb) {{
-          const objCheckboxes = document.querySelectorAll(`#objects-list-${{category}} .obj-checkbox`);
-          const checkedCount = Array.from(objCheckboxes).filter(cb => cb.checked).length;
-
-          if (checkedCount === 0) {{
-            masterCb.checked = false;
-            masterCb.indeterminate = false;
-          }} else if (checkedCount === objCheckboxes.length) {{
-            masterCb.checked = true;
-            masterCb.indeterminate = false;
-          }} else {{
-            masterCb.checked = false;
-            masterCb.indeterminate = true;
-          }}
+      function setSelection(group, mode) {{
+        for (const track of group.tracks) {{
+          const selected = mode === 'invert' ? !track.selected : mode === 'all';
+          if (track.selected !== selected) dirty.add(group.index);
+          track.selected = selected;
+          if (track.checkbox) track.checkbox.checked = selected;
         }}
+        syncMaster(group);
       }}
-    }});
+
+      const controlsByCategory = controls.querySelectorAll('.category-filter-group');
+      groups.forEach((group, index) => {{
+        group.index = index;
+        group.tracks.forEach(track => track.selected = true);
+        const element = controlsByCategory[index];
+        group.master = element.querySelector('.category-master-checkbox');
+        group.master.addEventListener('change', () => {{
+          setSelection(group, group.master.checked ? 'all' : 'none');
+          queueUpdate();
+        }});
+
+        const container = element.querySelector('.objects-container');
+        const list = element.querySelector('.objects-list');
+        const toggle = element.querySelector('.toggle-btn');
+        toggle.addEventListener('click', () => {{
+          if (!list.firstChild) {{
+            const fragment = document.createDocumentFragment();
+            for (const track of group.tracks) {{
+              const row = document.createElement('label');
+              row.className = 'object-item';
+              row.dataset.objectId = track.id;
+              const checkbox = document.createElement('input');
+              checkbox.type = 'checkbox';
+              checkbox.className = 'obj-checkbox';
+              checkbox.dataset.object = track.id;
+              checkbox.checked = track.selected;
+              checkbox.addEventListener('change', () => {{
+                track.selected = checkbox.checked;
+                dirty.add(index);
+                syncMaster(group);
+                queueUpdate();
+              }});
+              track.checkbox = checkbox;
+              row.append(checkbox, ' Object ' + track.id);
+              fragment.append(row);
+            }}
+            list.append(fragment);
+          }}
+          container.hidden = !container.hidden;
+          toggle.textContent = container.hidden ? '▼' : '▲';
+          toggle.setAttribute('aria-expanded', String(!container.hidden));
+          if (plotReady) Plotly.Plots.resize(plot);
+        }});
+        element.querySelector('.object-search').addEventListener('input', event => {{
+          const term = event.target.value.trim().toLowerCase();
+          for (const item of list.children) item.hidden = !item.textContent.toLowerCase().includes(term);
+        }});
+        element.querySelector('.object-controls').addEventListener('click', event => {{
+          if (!event.target.dataset.selection) return;
+          setSelection(group, event.target.dataset.selection);
+          queueUpdate();
+        }});
+      }});
+
+      document.getElementById('global-selection').addEventListener('click', event => {{
+        if (!event.target.dataset.selection) return;
+        groups.forEach(group => setSelection(group, event.target.dataset.selection));
+        queueUpdate();
+      }});
+
+      requestAnimationFrame(() => {{
+        // Keep the 2D viewer usable on systems where the browser disables WebGL.
+        const gl = data.is_2d ? document.createElement('canvas').getContext('webgl') : null;
+        const traceType = data.is_2d ? (gl ? 'scattergl' : 'scatter') : 'scatter3d';
+        gl?.getExtension('WEBGL_lose_context')?.loseContext();
+        const traces = groups.flatMap(group => coordinates(group).map((coords, i) => ({{
+          ...coords,
+          type: traceType,
+          ...(data.is_2d ? {{xaxis: i ? 'x2' : 'x', yaxis: i ? 'y2' : 'y'}} : {{scene: i ? 'scene2' : 'scene'}}),
+          mode: 'lines', line: {{color: group.color, width: 2}}, connectgaps: false,
+          name: 'Cat ' + group.category, showlegend: false, hoverinfo: 'skip'
+        }})));
+        dirty.clear();
+        Plotly.newPlot(plot, traces, layout, config).then(() => {{
+          plotReady = true;
+          queueUpdate();
+        }}).catch(error => {{
+          plot.textContent = 'The track plot could not be rendered.';
+          console.error(error);
+        }});
+      }});
+    }}
   </script>
 </body>
 </html>
 """
-
-    if use_external_js:
-        js_content = f'window.TRACK_DATA = {data_json};'
-        return html, (external_js_file, js_content)
-    else:
-        return html, None
+    if external_js_file:
+        return html, (external_js_file, f'window.TRACK_DATA = {data_json};')
+    return html, None
 
 
 def json_dumps_safe(obj):
@@ -925,7 +589,7 @@ def summary_figures(df, fit_stats, color_map=None):
 
                 fig.add_trace(
                     go.Violin(
-                        x=[str(cat)] * len(values),
+                        x0=str(cat),
                         y=values,
                         marker_color=color_map.get(cat, 'black'),
                         legendgroup=f'cat{cat}',
@@ -1036,21 +700,32 @@ def embedding_figures(scores, axes, color_map=None):
     axis_pairs = list(combinations(axes, 2))
     fig_2d = None
     if axis_pairs:
-        fig_2d = make_subplots(rows=math.ceil(len(axis_pairs) / 3), cols=min(3, len(axis_pairs)),
+        n_rows = math.ceil(len(axis_pairs) / 3)
+        fig_2d = make_subplots(rows=n_rows, cols=min(3, len(axis_pairs)),
                                subplot_titles=[f'{x} vs {y}' for x, y in axis_pairs])
+        fig_2d.update_layout(height=420 * n_rows + 90)
+    dense = len(scores) >= 1000
+    scatter = go.Scattergl if dense else go.Scatter
     for i, (x, y) in enumerate(axis_pairs):
         row, col = divmod(i, 3)
         x_axis = 'x' if i == 0 else f'x{i + 1}'
-        fig_2d.update_yaxes(scaleanchor=x_axis, scaleratio=1, row=row + 1, col=col + 1)
-        plot_span = max(scores[x].max() - scores[x].min(), scores[y].max() - scores[y].min())
+        bounds = scores[[x, y]].replace([np.inf, -np.inf], np.nan).agg(['min', 'max']).fillna(0)
+        plot_span = (bounds.loc['max'] - bounds.loc['min']).max() or 1.0
+        centers = bounds.mean()
+        half_span = 0.54 * plot_span
+        # Match the data spans and let Plotly shrink the domain to a square when resized.
+        fig_2d.update_xaxes(title_text=x, range=[centers[x] - half_span, centers[x] + half_span],
+                            constrain='domain', row=row + 1, col=col + 1)
+        fig_2d.update_yaxes(title_text=y, range=[centers[y] - half_span, centers[y] + half_span],
+                            constrain='domain', scaleanchor=x_axis, scaleratio=1, row=row + 1, col=col + 1)
         for cat in categories:
             df_cat = scores[scores['Category'] == cat]
             fig_2d.add_trace(
-                go.Scatter(
+                scatter(
                     x=df_cat[x],
                     y=df_cat[y],
                     mode='markers',
-                    marker=dict(color=color_map[str(cat)], size=10),
+                    marker=dict(color=color_map[str(cat)], size=4 if dense else 5, opacity=0.8),
                     name=f'Cat {cat}',
                     legendgroup=f'cat{cat}',
                     showlegend=(i == 0)
@@ -1060,11 +735,9 @@ def embedding_figures(scores, axes, color_map=None):
             if len(categories) > 1:
                 points = df_cat[[x, y]].to_numpy(dtype=float)
                 fig_2d.add_shape(
-                    type='path', path=enclosing_outline_path(points, 0.01 * (plot_span or 1.0)),
+                    type='path', path=enclosing_outline_path(points, 0.01 * plot_span),
                     line=dict(color=color_map[str(cat)]), layer='below', row=row + 1, col=col + 1
                 )
-        fig_2d.update_xaxes(title_text=x, row=row + 1, col=col + 1)
-        fig_2d.update_yaxes(title_text=y, row=row + 1, col=col + 1)
 
     # 3D scatter plots
     axis_triples = list(combinations(axes, 3))
@@ -1111,189 +784,89 @@ def embedding_figures(scores, axes, color_map=None):
 
 def msd_graphs(df_msd, df_msd_loglogfits_long, color_map):
     fit_stats = {}
-    for cat in df_msd_loglogfits_long['Category'].unique():
-        cat_rows = df_msd_loglogfits_long[df_msd_loglogfits_long['Category'] == cat]
-        fit_stats[cat] = {
-            'slope': cat_rows.loc[cat_rows['Statistic'] == 'Slope', 'Value'].values[0],
-            'ci_low': cat_rows.loc[cat_rows['Statistic'] == 'Lower 95% CI', 'Value'].values[0],
-            'ci_high': cat_rows.loc[cat_rows['Statistic'] == 'Upper 95% CI', 'Value'].values[0],
-            'r2': cat_rows.loc[cat_rows['Statistic'] == 'Fit R2', 'Value'].values[0],
-            'max_tau': cat_rows.loc[cat_rows['Statistic'] == 'Fit Max. Tau', 'Value'].values[0]
+    for cat, rows in df_msd_loglogfits_long.groupby('Category'):
+        metrics = rows.set_index('Statistic')['Value']
+        fit_stats[str(cat)] = {
+            'slope': metrics['Slope'], 'ci_low': metrics['Lower 95% CI'], 'ci_high': metrics['Upper 95% CI'],
+            'r2': metrics['Fit R2'], 'max_tau': metrics['Fit Max. Tau'],
         }
-    id_cols = ['Object ID', 'Category']
-    tau_cols = [col for col in df_msd.columns if col not in id_cols]
-    df_long = df_msd.melt(id_vars=id_cols, value_vars=tau_cols, var_name='tau', value_name='msd')
-    df_long['tau'] = df_long['tau'].astype(float)
-    df_long = df_long[(df_long['tau'] > 0) & (df_long['msd'] > 0)]
-    df_long['log_tau'] = np.log10(df_long['tau'])
-    df_long['log_msd'] = np.log10(df_long['msd'])
 
-    x_min, x_max = df_long['log_tau'].min(), df_long['log_tau'].max()
-    y_min, y_max = df_long['log_msd'].min(), df_long['log_msd'].max()
-    categories = sorted([str(cat) for cat in df_long['Category'].unique() if pd.notnull(cat)])
+    tau_cols = df_msd.columns.drop(['Object ID', 'Category'])
+    tau = tau_cols.astype(float).to_numpy()
+    keep = np.isfinite(tau) & (tau > 0)
+    log_tau = np.log10(tau[keep])
+    raw = df_msd[tau_cols[keep]].to_numpy(dtype=float)
+    valid = np.isfinite(raw) & (raw > 0)
+    log_msd = np.log10(raw, where=valid, out=np.full(raw.shape, np.nan))
 
-    mem_est = estimate_msd_processing_memory(df_long, len(categories))
-    use_multiprocessing = mem_est['use_multiprocessing']
-
-    msd_figure_categories = {}
-    if len(categories) > 1 and use_multiprocessing:
-        num_workers = max(1, min(mp.cpu_count() - 1, len(categories)))
-        try:
-            with mp.Pool(processes=num_workers) as pool:
-                args_list = [(category, df_long, fit_stats, x_min, x_max, y_min, y_max)
-                             for category in categories]
-                results = pool.map(msd_category_figure, args_list)
-                msd_figure_categories = dict(results)
-                gc.collect()
-        except Exception:
-            for category in categories:
-                fig = msd_category_figure((category, df_long, fit_stats, x_min, x_max, y_min, y_max))
-                msd_figure_categories[fig[0]] = fig[1]
-            gc.collect()
+    overview = go.Figure()
+    category_figures = {}
+    if valid.any():
+        used_tau = valid.any(axis=0)
+        x_range = [log_tau[used_tau].min(), log_tau[used_tau].max()]
+        y_range = [np.nanmin(log_msd), np.nanmax(log_msd)]
     else:
-        for i, category in enumerate(categories):
-            fig = msd_category_figure((category, df_long, fit_stats, x_min, x_max, y_min, y_max))
-            msd_figure_categories[fig[0]] = fig[1]
-            if (i + 1) % 3 == 0:
-                gc.collect()
-        gc.collect()
+        x_range = y_range = None
 
-    msd_figure_all = go.Figure()
-    for category in categories:
-        cat_df = df_long[df_long['Category'] == category]
-        mean_log = cat_df.groupby('log_tau')['log_msd'].mean().reset_index()
-        x = mean_log['log_tau'].values
-        y = mean_log['log_msd'].values
-        stats = fit_stats.get(category, {})
+    for cat, indices in df_msd.groupby('Category', sort=True).indices.items():
+        positions = indices[valid[indices].any(axis=1)]
+        if not len(positions):
+            continue
+        cat = str(cat)
+        values = log_msd[positions]
+        present = valid[positions]
+        count = present.sum(axis=0)
+        columns = np.flatnonzero(count)
+        columns = columns[np.argsort(log_tau[columns])]
+        x = log_tau[columns]
+        y = np.nansum(values, axis=0)[columns] / count[columns]
+
+        stats = fit_stats.get(cat, {})
         slope = stats.get('slope', np.nan)
-        intercept = y[0] - slope * x[0] if not np.isnan(slope) else np.nan
-        x_fit_start = x[0]
-        x_fit_end = x[-1]
-        x_fit = [x_fit_start, x_fit_end]
-        y_fit_line = [slope * xi + intercept for xi in x_fit]
+        x_fit = [x[0], x[-1]]
+        y_fit = [y[0] + slope * (xi - x[0]) for xi in x_fit]
+        max_tau = stats.get('max_tau', np.nan)
+        if not np.isfinite(max_tau):
+            max_tau = 10 ** x[-1]
+        fit_range = f'{int(round(10 ** x[0]))}–{int(round(max_tau))}'
+        color = color_map.get(cat, 'blue')
+        overview.add_traces([
+            go.Scatter(x=x, y=y, mode='lines', name=f'Category {cat}', line=dict(color=color, width=3)),
+            go.Scatter(x=x_fit, y=y_fit, mode='lines', name=f'Linear fit (Cat {cat}, tau {fit_range})',
+                       line=dict(color=color, width=2, dash='dash')),
+        ])
 
-        color = color_map.get(category, 'blue')
-        msd_figure_all.add_trace(go.Scatter(
-            x=x, y=y,
-            mode='lines',
-            name=f'Category {category}',
-            line=dict(color=color, width=3)
-        ))
-        msd_figure_all.add_trace(go.Scatter(
-            x=x_fit, y=y_fit_line,
-            mode='lines',
-            name=f'Linear fit (Cat {category}, tau {int(round(10 ** x_fit_start))}–{int(round(stats.get("max_tau", x[-1])))} )',
-            line=dict(color=color, width=2, dash='dash'),
-            showlegend=True
-        ))
-    msd_figure_all.update_layout(
-        title='Mean log(MSD) for All Categories',
-        xaxis_title='log10(Tau)',
-        yaxis_title='log10(MSD)',
-        template='simple_white',
-        xaxis=dict(range=[x_min, x_max]),
-        yaxis=dict(range=[y_min, y_max])
-    )
+        # Keep every positive MSD value, with a gap after each object's curve.
+        mask = np.column_stack((present, np.ones(len(positions), dtype=bool)))
+        curve_x = np.broadcast_to(np.append(log_tau, np.nan), mask.shape)[mask]
+        curve_y = np.column_stack((values, np.full(len(positions), np.nan)))[mask]
+        objects = df_msd['Object ID'].iloc[positions].to_numpy(dtype=np.int64)
+        curve_ids = np.broadcast_to(objects[:, None], mask.shape)[mask]
+        trace = go.Scattergl if len(curve_x) >= 10000 else go.Scatter
+        fig = go.Figure([
+            trace(x=curve_x, y=curve_y, customdata=curve_ids, mode='lines', connectgaps=False,
+                  line=dict(color='lightgrey', width=1), showlegend=False,
+                  hovertemplate='Object %{customdata}<br>log10(Tau): %{x}<br>log10(MSD): %{y}<extra></extra>'),
+            trace(x=x_fit, y=y_fit, mode='lines', line=dict(color='red', width=2, dash='dash'),
+                  name=f'Linear fit (tau {fit_range})', legendrank=2),
+            trace(x=x, y=y, mode='lines', line=dict(color='black', width=3),
+                  name='Mean log(MSD)', legendrank=1),
+        ])
+        fig.add_annotation(
+            xref='paper', yref='paper', x=0.05, y=0.95, showarrow=False, align='left',
+            text=(f"Slope: {slope:.3f}<br>"
+                  f"95% CI: {stats.get('ci_low', np.nan):.3f}, {stats.get('ci_high', np.nan):.3f}<br>"
+                  f"R2: {stats.get('r2', np.nan):.3f}"),
+            font=dict(size=14, color='red'), bgcolor='white',
+        )
+        category_figures[cat] = fig
 
-    return msd_figure_all, msd_figure_categories, fit_stats
+    for fig, title in [(overview, 'Mean log(MSD) for All Categories'),
+                       *((fig, f'Category {cat}') for cat, fig in category_figures.items())]:
+        fig.update_layout(title=title, xaxis_title='log10(Tau)', yaxis_title='log10(MSD)',
+                          template='simple_white', xaxis=dict(range=x_range), yaxis=dict(range=y_range))
 
-
-def msd_category_figure(args):
-    category, df_long, fit_stats, x_min, x_max, y_min, y_max = args
-
-    cat_df = df_long[df_long['Category'] == category]
-    fig = go.Figure()
-
-    for obj_id, group in cat_df.groupby('Object ID'):
-        fig.add_trace(go.Scatter(
-            x=group['log_tau'],
-            y=group['log_msd'],
-            mode='lines',
-            line=dict(color='lightgrey', width=1),
-            showlegend=False
-        ))
-
-    mean_log = cat_df.groupby('log_tau')['log_msd'].mean().reset_index()
-    x = mean_log['log_tau'].values
-    y = mean_log['log_msd'].values
-
-    stats = fit_stats.get(category, {})
-    slope = stats.get('slope', np.nan)
-    intercept = y[0] - slope * x[0] if not np.isnan(slope) else np.nan
-    x_fit_start = x[0]
-    x_fit_end = x[-1]
-    x_fit = [x_fit_start, x_fit_end]
-    y_fit_line = [slope * xi + intercept for xi in x_fit]
-
-    annotation_text = (
-        f"Slope: {slope:.3f}<br>"
-        f"95% CI: {stats.get('ci_low', np.nan):.3f}, {stats.get('ci_high', np.nan):.3f}<br>"
-        f"R2: {stats.get('r2', np.nan):.3f}"
-    )
-
-    fig.add_trace(go.Scatter(
-        x=x, y=y,
-        mode='lines',
-        line=dict(color='black', width=3),
-        name='Mean log(MSD)'
-    ))
-    fig.add_trace(go.Scatter(
-        x=x_fit,
-        y=y_fit_line,
-        mode='lines',
-        line=dict(color='red', width=2, dash='dash'),
-        name=f'Linear fit (tau {int(round(10 ** x_fit_start))}–{int(round(stats.get("max_tau", x[-1])))} )',
-    ))
-    fig.add_annotation(
-        xref='paper', yref='paper',
-        x=0.05, y=0.95,
-        text=annotation_text,
-        showarrow=False,
-        align='left',
-        font=dict(size=14, color='red'),
-        bgcolor='white'
-    )
-    fig.update_layout(
-        title=f'Category {category}',
-        xaxis_title='log10(Tau)',
-        yaxis_title='log10(MSD)',
-        template='simple_white',
-        xaxis=dict(range=[x_min, x_max]),
-        yaxis=dict(range=[y_min, y_max])
-    )
-
-    return (category, fig)
-
-
-def estimate_msd_processing_memory(df_long, num_categories):
-    mem_info = psutil.virtual_memory()
-    available_gb = mem_info.available / (1024 ** 3)
-
-    df_size_gb = df_long.memory_usage(deep=True).sum() / (1024 ** 3)
-    num_objects = df_long['Object ID'].nunique()
-
-    estimated_output_bytes = num_objects * num_categories * 500
-    estimated_output_gb = estimated_output_bytes / (1024 ** 3)
-
-    if num_objects > 1000:
-        peak_multiplier = 0.8
-    elif num_objects > 500:
-        peak_multiplier = 0.7
-    else:
-        peak_multiplier = 0.6
-
-    estimated_peak_gb = (df_size_gb + estimated_output_gb) * peak_multiplier
-    use_multiprocessing = estimated_peak_gb <= (available_gb * MEMORY_SAFETY_THRESHOLD)
-
-    return {
-        'input_size_gb': df_size_gb,
-        'estimated_output_gb': estimated_output_gb,
-        'estimated_peak_gb': estimated_peak_gb,
-        'available_gb': available_gb,
-        'use_multiprocessing': use_multiprocessing,
-        'num_objects': num_objects,
-        'num_categories': num_categories
-    }
+    return overview, category_figures, fit_stats
 
 
 def contacts_figures(df_contacts, df_contpercat, color_map=None):
@@ -1333,7 +906,7 @@ def contacts_figures(df_contacts, df_contpercat, color_map=None):
             df_cat = df_contacts[df_contacts['Category'] == cat]
             fig.add_trace(
                 go.Violin(
-                    x=[str(cat)] * len(df_cat),
+                    x0=str(cat),
                     y=df_cat[col],
                     marker_color=color_map.get(cat, 'black'),
                     legendgroup=f'cat{cat}',
@@ -1384,9 +957,98 @@ def contacts_figures(df_contacts, df_contpercat, color_map=None):
     return [fig]
 
 
+def write_figure_report(filename, panels, *, resizable_biplots=False):
+    if not resizable_biplots and len(panels) == 1 and not any(trace.type == 'scattergl' for trace in panels[0][1].data):
+        panels[0][1].write_html(filename, include_plotlyjs='cdn', config={'responsive': True})
+        return
+
+    with open(filename, 'w', encoding='utf-8') as report:
+        report.write(f'''<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{escape(Path(filename).stem)}</title>
+<script src="https://cdn.plot.ly/plotly-{get_plotlyjs_version()}.min.js"></script>
+<style>
+body {{font-family: sans-serif; margin: 12px;}}
+summary {{padding: 8px; background: #f3f3f3; cursor: pointer; font-weight: 600;}}
+.figure-panel {{margin-bottom: 8px;}}
+.plot {{width: 100%; min-height: 450px;}}
+.plot-size {{display: flex; align-items: center; gap: 8px; padding: 8px;}}
+.plot-viewport {{overflow-x: auto;}}
+.plot-viewport .plot {{margin-inline: auto; min-height: 0;}}
+</style></head><body>
+''')
+        for index, (label, fig) in enumerate(panels):
+            open_attr = ' open' if index == 0 else ''
+            report.write(f'<details class="figure-panel"{open_attr}><summary>{escape(label)}</summary>')
+            if resizable_biplots and index == 0:
+                report.write('<label class="plot-size">Plot size '
+                             '<input type="range" min="50" max="200" step="10" value="100" disabled>'
+                             '<output>100%</output></label><div class="plot-viewport"><div class="plot"></div></div>')
+            else:
+                report.write('<div class="plot"></div>')
+            report.write('<script type="application/json">')
+            report.write(to_json(fig).replace('</', '<\\/'))
+            report.write('</script></details>\n')
+        report.write('''<script>
+let webglAvailable;
+async function renderPanel(panel) {
+    if (!panel.open || panel.dataset.rendered) return;
+    panel.dataset.rendered = 'true';
+    const data = panel.querySelector('script');
+    const plot = panel.querySelector('.plot');
+    try {
+        const figure = JSON.parse(data.textContent);
+        if (figure.data.some(trace => trace.type === 'scattergl')) {
+            if (webglAvailable === undefined) {
+                const gl = document.createElement('canvas').getContext('webgl');
+                webglAvailable = Boolean(gl);
+                gl?.getExtension('WEBGL_lose_context')?.loseContext();
+            }
+            if (!webglAvailable) {
+                for (const trace of figure.data) {
+                    if (trace.type === 'scattergl') trace.type = 'scatter';
+                }
+            }
+        }
+        await Plotly.newPlot(plot, figure.data, figure.layout, {responsive: true});
+        const scale = panel.querySelector('.plot-size input');
+        if (scale) {
+            const value = panel.querySelector('.plot-size output');
+            const viewport = plot.parentElement;
+            const baseHeight = figure.layout.height;
+            function resizePlot() {
+                if (!panel.open || !viewport.clientWidth) return;
+                const factor = scale.valueAsNumber / 100;
+                const width = Math.round(viewport.clientWidth * factor);
+                const height = Math.round(baseHeight * factor);
+                if (plot.layout.width === width && plot.layout.height === height) return;
+                plot.style.width = width + 'px';
+                Plotly.relayout(plot, {width, height});
+            }
+            scale.addEventListener('input', () => { value.value = scale.value + '%'; });
+            scale.addEventListener('change', resizePlot);
+            new ResizeObserver(resizePlot).observe(viewport);
+            scale.disabled = false;
+        }
+        data.remove();
+    } catch (error) {
+        delete panel.dataset.rendered;
+        plot.textContent = 'This plot could not be rendered.';
+        console.error(error);
+    }
+}
+for (const panel of document.querySelectorAll('.figure-panel')) {
+    panel.addEventListener('toggle', () => renderPanel(panel));
+    if (panel.open) renderPanel(panel);
+}
+</script></body></html>
+''')
+
+
 def save_all_figures(df_sum, df_segments, df_pca, df_msd, df_msd_loglogfits, df_contacts, df_contpercat,
-                     savefile, cat_provided, twodim_mode, df_umap=None):
-    for df in [df_sum, df_segments, df_pca, df_umap, df_msd, df_contacts, df_contpercat]:
+                     savefile, cat_provided, twodim_mode, df_umap=None, df_autoencoder=None):
+    for df in [df_sum, df_segments, df_pca, df_umap, df_autoencoder, df_msd, df_contacts, df_contpercat]:
         if df is not None and not df.empty:
             if 'Object ID' in df.columns:
                 df['Object ID'] = df['Object ID'].astype(int)
@@ -1427,43 +1089,36 @@ def save_all_figures(df_sum, df_segments, df_pca, df_msd, df_msd_loglogfits, df_
         pass
 
     embedding_colors = get_category_color_map(categories)
-    for method, scores, prefix in [('PCA', df_pca, 'PC'), ('UMAP', df_umap, 'UMAP')]:
+    for method, scores, prefix in [
+        ('PCA', df_pca, 'PC'), ('UMAP', df_umap, 'UMAP'), ('Autoencoder', df_autoencoder, 'AE')
+    ]:
         if scores is None or scores.empty:
             continue
         axes = [column for column in scores if column.startswith(prefix)][:4]
-        figures = embedding_figures(scores, axes, color_map=embedding_colors)
-        with open(f'{savefile}_Figures_{method}.html', 'w', encoding='utf-8') as f:
-            for index, figure in enumerate(figures):
-                if figure is not None:
-                    f.write(figure.to_html(full_html=False, include_plotlyjs='cdn' if index == 0 else False,
-                                           config={'responsive': True}))
+        violin, biplots, scatter_3d = embedding_figures(scores, axes, color_map=embedding_colors)
+        panels = [('2D scatter plots', biplots), ('Distributions', violin), ('3D scatter plots', scatter_3d)]
+        write_figure_report(f'{savefile}_Figures_{method}.html',
+                            [(title, fig) for title, fig in panels if fig is not None],
+                            resizable_biplots=biplots is not None)
 
     if df_msd_loglogfits_long is not None:
         msd_fig_all, msd_category_figs, fit_stats = msd_graphs(df_msd, df_msd_loglogfits_long, color_map)
         if cat_provided:
-            with open(f'{savefile}_Figures_MSD.html', 'w', encoding='utf-8') as f:
-                f.write(msd_fig_all.to_html(full_html=True, include_plotlyjs='cdn'))
-                for cat, fig in msd_category_figs.items():
-                    f.write(fig.to_html(full_html=False, include_plotlyjs=False))
+            panels = [('All categories', msd_fig_all)]
+            panels.extend((f'Category {cat}: individual MSD curves', fig) for cat, fig in msd_category_figs.items())
         else:
-            single_fig = next(iter(msd_category_figs.values()), msd_fig_all)
-            with open(f'{savefile}_Figures_MSD.html', 'w', encoding='utf-8') as f:
-                f.write(single_fig.to_html(full_html=True, include_plotlyjs='cdn'))
+            panels = [('Individual MSD curves', next(iter(msd_category_figs.values()), msd_fig_all))]
+        write_figure_report(f'{savefile}_Figures_MSD.html', panels)
         fit_stats_for_summary = fit_stats
     else:
         fit_stats_for_summary = None
 
     if df_contacts is not None and df_contpercat is not None and not df_contacts.empty and not df_contpercat.empty:
-        contacts_figs = contacts_figures(df_contacts, df_contpercat, color_map=color_map)
-        with open(f'{savefile}_Figures_Contacts.html', 'w', encoding='utf-8') as f:
-            for fig in contacts_figs:
-                f.write(fig.to_html(full_html=True, include_plotlyjs='cdn', config={'responsive': True}))
+        panels = [('Contacts', fig) for fig in contacts_figures(df_contacts, df_contpercat, color_map=color_map)]
+        write_figure_report(f'{savefile}_Figures_Contacts.html', panels)
 
-    sumstat_figs = summary_figures(df_sum, fit_stats_for_summary, color_map=color_map)
-    with open(f'{savefile}_Figures_Summary-Features.html', 'w', encoding='utf-8') as f:
-        for fig in sumstat_figs:
-            fig_html = fig.to_html(full_html=False, include_plotlyjs='cdn', config={'responsive': True})
-            f.write(f"<div style='width:95vw;'>{fig_html}</div>")
+    panels = [('Summary features', fig) for fig in summary_figures(df_sum, fit_stats_for_summary, color_map=color_map)]
+    write_figure_report(f'{savefile}_Figures_Summary-Features.html', panels)
 
     return
 

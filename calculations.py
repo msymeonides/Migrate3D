@@ -1,14 +1,13 @@
 import gc
 import multiprocessing as mp
-from multiprocessing import shared_memory
+from concurrent.futures import ProcessPoolExecutor
 import numpy as np
 import pandas as pd
 import os
-import pickle
 import psutil
 import shutil
+import tempfile
 
-OBJECT_COUNT_THRESHOLD = 200
 MEMORY_SAFETY_THRESHOLD = 0.75
 
 
@@ -114,370 +113,92 @@ def calculations(object_data, tau, object_id, parameters):
     return df_object_calcs, angle_steps, angle_medians_dict
 
 
-def process_object_chunk_to_file(chunk_info):
-    object_chunk, shm_name, arr_shape, arr_dtype, tau, parameters, output_dir, chunk_id = chunk_info
-
-    shm = shared_memory.SharedMemory(name=shm_name)
-    arr_segments = np.ndarray(arr_shape, dtype=arr_dtype, buffer=shm.buf)
-
-    output_file = os.path.join(output_dir, f"chunk_{chunk_id}_data.parquet")
-    chunk_angle_medians = {}
-    angle_steps = None
-
-    writer = None
-    try:
-        for obj_idx, obj in enumerate(object_chunk):
-            object_data = arr_segments[arr_segments[:, 0] == obj, :]
-            if len(object_data) > 0:
-                object_id = object_data[0, 0]
-                df_calcs, angle_steps_temp, angle_medians_dict = calculations(object_data, tau, object_id, parameters)
-
-                if writer is None:
-                    df_calcs.to_parquet(output_file, engine='pyarrow', compression='snappy', index=False)
-                else:
-                    existing_df = pd.read_parquet(output_file)
-                    combined_df = pd.concat([existing_df, df_calcs], ignore_index=True)
-                    combined_df.to_parquet(output_file, engine='pyarrow', compression='snappy', index=False)
-                    del existing_df, combined_df
-
-                writer = True
-
-                chunk_angle_medians[object_id] = angle_medians_dict
-                if angle_steps is None:
-                    angle_steps = angle_steps_temp
-
-                del df_calcs
-                gc.collect()
-    finally:
-        shm.close()
-
-    angle_file = os.path.join(output_dir, f"chunk_{chunk_id}_angles.pkl")
-    with open(angle_file, 'wb') as f:
-        pickle.dump((chunk_angle_medians, angle_steps), f)
-
-    return output_file if writer else None, angle_file
-
-
-def process_object_chunk_per_object_file(chunk_info):
-    object_chunk, shm_name, arr_shape, arr_dtype, tau, parameters, output_dir, chunk_id = chunk_info
-
-    shm = shared_memory.SharedMemory(name=shm_name)
-    arr_segments = np.ndarray(arr_shape, dtype=arr_dtype, buffer=shm.buf)
-
-    chunk_angle_medians = {}
-    angle_steps = None
+def process_object_chunk(tracks, tau, parameters, output_file):
     chunk_dfs = []
+    chunk_angle_medians = {}
+    angle_steps = None
 
-    try:
-        for obj_idx, obj in enumerate(object_chunk):
-            object_data = arr_segments[arr_segments[:, 0] == obj, :]
-            if len(object_data) > 0:
-                object_id = object_data[0, 0]
-                df_calcs, angle_steps_temp, angle_medians_dict = calculations(object_data, tau, object_id, parameters)
+    for object_data in tracks:
+        object_id = object_data[0, 0]
+        df_calcs, angle_steps, angle_medians = calculations(object_data, tau, object_id, parameters)
+        chunk_dfs.append(df_calcs)
+        chunk_angle_medians[object_id] = angle_medians
 
-                chunk_dfs.append(df_calcs)
-
-                chunk_angle_medians[object_id] = angle_medians_dict
-                if angle_steps is None:
-                    angle_steps = angle_steps_temp
-
-                del df_calcs
-
-                if (obj_idx + 1) % 100 == 0:
-                    gc.collect()
-    finally:
-        shm.close()
-
-    if chunk_dfs:
-        output_file = os.path.join(output_dir, f"chunk_{chunk_id}_data.parquet")
-        chunk_combined = pd.concat(chunk_dfs, ignore_index=True, copy=False)
-        del chunk_dfs
-        gc.collect()
-
+    chunk_combined = pd.concat(chunk_dfs, ignore_index=True, copy=False)
+    if output_file is not None:
         chunk_combined.to_parquet(output_file, engine='pyarrow', compression='snappy', index=False)
-        output_files = output_file
-    else:
-        output_files = None
-
-    angle_file = os.path.join(output_dir, f"chunk_{chunk_id}_angles.pkl")
-    with open(angle_file, 'wb') as f:
-        pickle.dump((chunk_angle_medians, angle_steps), f)
-
-    return output_files, angle_file
-
-
-def process_object_chunk_to_file_regular(chunk_info):
-    object_chunk, arr_segments, tau, parameters, output_dir, chunk_id = chunk_info
-
-    output_file = os.path.join(output_dir, f"chunk_{chunk_id}_data.parquet")
-    chunk_angle_medians = {}
-    angle_steps = None
-
-    writer = None
-    for obj_idx, obj in enumerate(object_chunk):
-        object_data = arr_segments[arr_segments[:, 0] == obj, :]
-        if len(object_data) > 0:
-            object_id = object_data[0, 0]
-            df_calcs, angle_steps_temp, angle_medians_dict = calculations(object_data, tau, object_id, parameters)
-
-            if writer is None:
-                df_calcs.to_parquet(output_file, engine='pyarrow', compression='snappy', index=False)
-            else:
-                existing_df = pd.read_parquet(output_file)
-                combined_df = pd.concat([existing_df, df_calcs], ignore_index=True)
-                combined_df.to_parquet(output_file, engine='pyarrow', compression='snappy', index=False)
-                del existing_df, combined_df
-
-            writer = True
-
-            chunk_angle_medians[object_id] = angle_medians_dict
-            if angle_steps is None:
-                angle_steps = angle_steps_temp
-
-            del df_calcs
-            gc.collect()
-
-    angle_file = os.path.join(output_dir, f"chunk_{chunk_id}_angles.pkl")
-    with open(angle_file, 'wb') as f:
-        pickle.dump((chunk_angle_medians, angle_steps), f)
-
-    return output_file if writer else None, angle_file
-
-
-def process_object_chunk_per_object_file_regular(chunk_info):
-    object_chunk, arr_segments, tau, parameters, output_dir, chunk_id = chunk_info
-
-    chunk_angle_medians = {}
-    angle_steps = None
-    chunk_dfs = []
-
-    for obj_idx, obj in enumerate(object_chunk):
-        object_data = arr_segments[arr_segments[:, 0] == obj, :]
-        if len(object_data) > 0:
-            object_id = object_data[0, 0]
-            df_calcs, angle_steps_temp, angle_medians_dict = calculations(object_data, tau, object_id, parameters)
-
-            chunk_dfs.append(df_calcs)
-
-            chunk_angle_medians[object_id] = angle_medians_dict
-            if angle_steps is None:
-                angle_steps = angle_steps_temp
-
-            del df_calcs
-
-            if (obj_idx + 1) % 100 == 0:
-                gc.collect()
-
-    if chunk_dfs:
-        output_file = os.path.join(output_dir, f"chunk_{chunk_id}_data.parquet")
-        chunk_combined = pd.concat(chunk_dfs, ignore_index=True, copy=False)
-        del chunk_dfs
-        gc.collect()
-
-        chunk_combined.to_parquet(output_file, engine='pyarrow', compression='snappy', index=False)
-        output_files = output_file
-    else:
-        output_files = None
-
-    angle_file = os.path.join(output_dir, f"chunk_{chunk_id}_angles.pkl")
-    with open(angle_file, 'wb') as f:
-        pickle.dump((chunk_angle_medians, angle_steps), f)
-
-    return output_files, angle_file
-
-
-def process_object_chunk_in_memory(chunk_info):
-    object_chunk, shm_name, arr_shape, arr_dtype, tau, parameters, chunk_id = chunk_info
-
-    shm = shared_memory.SharedMemory(name=shm_name)
-    arr_segments = np.ndarray(arr_shape, dtype=arr_dtype, buffer=shm.buf)
-
-    chunk_angle_medians = {}
-    angle_steps = None
-    chunk_dfs = []
-
-    try:
-        for obj in object_chunk:
-            object_data = arr_segments[arr_segments[:, 0] == obj, :]
-            if len(object_data) > 0:
-                object_id = object_data[0, 0]
-                df_calcs, angle_steps_temp, angle_medians_dict = calculations(object_data, tau, object_id, parameters)
-
-                chunk_dfs.append(df_calcs)
-                chunk_angle_medians[object_id] = angle_medians_dict
-                if angle_steps is None:
-                    angle_steps = angle_steps_temp
-    finally:
-        shm.close()
-
-    if chunk_dfs:
-        chunk_combined = pd.concat(chunk_dfs, ignore_index=True, copy=False)
-        del chunk_dfs
-        gc.collect()
-        return chunk_combined, chunk_angle_medians, angle_steps
-    else:
-        return None, chunk_angle_medians, angle_steps
-
-
-def process_object_chunk_in_memory_regular(chunk_info):
-    object_chunk, arr_segments, tau, parameters, chunk_id = chunk_info
-
-    chunk_angle_medians = {}
-    angle_steps = None
-    chunk_dfs = []
-
-    for obj in object_chunk:
-        object_data = arr_segments[arr_segments[:, 0] == obj, :]
-        if len(object_data) > 0:
-            object_id = object_data[0, 0]
-            df_calcs, angle_steps_temp, angle_medians_dict = calculations(object_data, tau, object_id, parameters)
-
-            chunk_dfs.append(df_calcs)
-            chunk_angle_medians[object_id] = angle_medians_dict
-            if angle_steps is None:
-                angle_steps = angle_steps_temp
-
-    if chunk_dfs:
-        chunk_combined = pd.concat(chunk_dfs, ignore_index=True, copy=False)
-        del chunk_dfs
-        gc.collect()
-        return chunk_combined, chunk_angle_medians, angle_steps
-    else:
-        return None, chunk_angle_medians, angle_steps
+        return output_file, chunk_angle_medians, angle_steps
+    return chunk_combined, chunk_angle_medians, angle_steps
 
 
 def calculations_parallel(arr_segments, unique_objects, tau, parameters, n_workers=None):
     max_processes = max(1, min(61, mp.cpu_count() - 2))
-    num_workers = n_workers if n_workers is not None else max_processes
-    total_objects = len(unique_objects)
+    if n_workers is not None:
+        max_processes = min(max_processes, max(1, n_workers))
+
+    # Build row indices once. Object arrays must be serialized so each worker
+    # receives valid Python objects in its own address space.
+    rows_by_object = pd.Series(arr_segments[:, 0], copy=False).groupby(
+        arr_segments[:, 0], sort=False
+    ).indices
+    track_rows = [rows_by_object[obj] for obj in unique_objects if obj in rows_by_object]
+    if not track_rows:
+        return [], None, {}
+
+    chunk_size = 1 if len(track_rows) <= max_processes else 50
+    chunks = [track_rows[i:i + chunk_size] for i in range(0, len(track_rows), chunk_size)]
 
     mem_est = estimate_memory_requirements(arr_segments, unique_objects, tau)
-
     use_parquet = mem_est['use_parquet']
-
-    if total_objects <= num_workers:
-        chunk_size = 1
-    else:
-        chunk_size = 50
-
-    gc.collect()
-
-    object_chunks = []
-    for i in range(0, total_objects, chunk_size):
-        chunk = unique_objects[i:i + chunk_size]
-        object_chunks.append(chunk)
-
-    use_shared_memory = arr_segments.nbytes > 20 * 1024 * 1024
-
+    biggest_chunk_rows = max(sum(map(len, chunk)) for chunk in chunks)
+    biggest_chunk_gb = mem_est['estimated_output_size_gb'] * biggest_chunk_rows / len(arr_segments)
+    memory_budget_gb = mem_est['available_gb'] * MEMORY_SAFETY_THRESHOLD
     if not use_parquet:
-        all_angle_medians = {}
-        all_angle_steps = None
-        all_calcs = []
+        memory_budget_gb -= mem_est['estimated_output_size_gb']
+    # Allow room for per-track frames, their concatenation, and serialization.
+    memory_slots = max(1, int(memory_budget_gb / (4 * biggest_chunk_gb)))
+    num_workers = min(max_processes, len(chunks), memory_slots)
 
-        if use_shared_memory:
-            shm = shared_memory.SharedMemory(create=True, size=arr_segments.nbytes)
-            shared_array = np.ndarray(arr_segments.shape, dtype=arr_segments.dtype, buffer=shm.buf)
-            shared_array[:] = arr_segments[:]
-
-            try:
-                chunk_infos = [
-                    (chunk, shm.name, arr_segments.shape, arr_segments.dtype, tau, parameters, i)
-                    for i, chunk in enumerate(object_chunks)
-                ]
-
-                with mp.Pool(processes=num_workers) as pool:
-                    for i, (df_chunk, angle_medians, angle_steps) in enumerate(pool.imap_unordered(process_object_chunk_in_memory, chunk_infos)):
-                        if df_chunk is not None:
-                            all_calcs.append(df_chunk)
-                        all_angle_medians.update(angle_medians)
-                        if all_angle_steps is None:
-                            all_angle_steps = angle_steps
-            finally:
-                shm.close()
-                shm.unlink()
-        else:
-            chunk_infos = [
-                (chunk, arr_segments, tau, parameters, i)
-                for i, chunk in enumerate(object_chunks)
-            ]
-
-            with mp.Pool(processes=num_workers) as pool:
-                for i, (df_chunk, angle_medians, angle_steps) in enumerate(pool.imap_unordered(process_object_chunk_in_memory_regular, chunk_infos)):
-                    if df_chunk is not None:
-                        all_calcs.append(df_chunk)
-                    all_angle_medians.update(angle_medians)
-                    if all_angle_steps is None:
-                        all_angle_steps = angle_steps
-
-        return all_calcs, all_angle_steps, all_angle_medians
-
-    else:
-        base_savefile = parameters.get('savefile', None)
+    calculation_parameters = {key: parameters[key] for key in ('timelapse', 'arrest_limit')}
+    calcs_dir = None
+    if use_parquet:
+        base_savefile = parameters.get('savefile')
         if base_savefile:
-            calcs_dir = base_savefile + "_calcs"
+            directory, basename = os.path.split(os.path.abspath(base_savefile))
+            calcs_dir = tempfile.mkdtemp(prefix=f"{basename}_calcs_", dir=directory)
         else:
-            project_dir = os.path.dirname(os.path.abspath(__file__))
-            calcs_dir = os.path.join(project_dir, "temp_calculations")
+            calcs_dir = tempfile.mkdtemp(prefix="migrate3d_calcs_")
 
-        if os.path.exists(calcs_dir):
-            try:
-                shutil.rmtree(calcs_dir)
-            except Exception:
-                pass
-        os.makedirs(calcs_dir, exist_ok=True)
+    all_calcs = []
+    all_angle_steps = None
+    all_angle_medians = {}
+    parquet_manifest = []
 
-        all_calcs = []
-        all_angle_medians = {}
-        all_angle_steps = None
-        parquet_manifest = []
+    try:
+        with ProcessPoolExecutor(max_workers=num_workers) as executor:
+            jobs = []
+            for chunk_id, chunk in enumerate(chunks):
+                tracks = [arr_segments[rows] for rows in chunk]
+                output_file = os.path.join(calcs_dir, f"chunk_{chunk_id}_data.parquet") if calcs_dir else None
+                jobs.append(executor.submit(process_object_chunk, tracks, tau, calculation_parameters, output_file))
 
-        try:
-            if use_shared_memory:
-                shm = shared_memory.SharedMemory(create=True, size=arr_segments.nbytes)
-                shared_array = np.ndarray(arr_segments.shape, dtype=arr_segments.dtype, buffer=shm.buf)
-                shared_array[:] = arr_segments[:]
+            for job in jobs:
+                result, angle_medians, all_angle_steps = job.result()
+                all_angle_medians.update(angle_medians)
+                if use_parquet:
+                    parquet_manifest.append(result)
+                else:
+                    all_calcs.append(result)
+    except BaseException:
+        if calcs_dir:
+            shutil.rmtree(calcs_dir, ignore_errors=True)
+        raise
 
-                try:
-                    chunk_infos = [
-                        (chunk, shm.name, arr_segments.shape, arr_segments.dtype, tau, parameters, calcs_dir, i)
-                        for i, chunk in enumerate(object_chunks)
-                    ]
+    if use_parquet:
+        parameters['calcs_manifest'] = parquet_manifest
+        parameters['calcs_dir'] = calcs_dir
 
-                    with mp.Pool(processes=num_workers) as pool:
-                        chunk_results = pool.map(process_object_chunk_per_object_file, chunk_infos)
-                finally:
-                    shm.close()
-                    shm.unlink()
-            else:
-                chunk_infos = [
-                    (chunk, arr_segments, tau, parameters, calcs_dir, i)
-                    for i, chunk in enumerate(object_chunks)
-                ]
-
-                with mp.Pool(processes=num_workers) as pool:
-                    chunk_results = pool.map(process_object_chunk_per_object_file_regular, chunk_infos)
-
-            for data_files, angle_file in chunk_results:
-                with open(angle_file, 'rb') as f:
-                    chunk_angle_medians, angle_steps = pickle.load(f)
-                all_angle_medians.update(chunk_angle_medians)
-                if all_angle_steps is None:
-                    all_angle_steps = angle_steps
-
-                if data_files is not None:
-                    parquet_manifest.append(data_files)
-
-            parameters['calcs_manifest'] = parquet_manifest
-            parameters['calcs_dir'] = calcs_dir
-
-            return all_calcs, all_angle_steps, all_angle_medians
-
-        except Exception:
-            try:
-                shutil.rmtree(calcs_dir)
-            except Exception:
-                pass
-            raise
+    return all_calcs, all_angle_steps, all_angle_medians
 
 
 def estimate_memory_requirements(arr_segments, unique_objects, tau):

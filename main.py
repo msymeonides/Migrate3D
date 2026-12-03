@@ -341,7 +341,7 @@ app.layout = dbc.Container(
                                             'value': 'Attractors'},
                                         {'label': ' Helicity (calculates additional summary features; use for tracks which exhibit helical motion)',
                                             'value': 'Helicity'},
-                                        {'label': ' Generate Figures (creates figures for summary features, PCA, UMAP, and MSD)',
+                                        {'label': ' Generate Figures (creates figures for summary features, PCA, UMAP, autoencoder, and MSD)',
                                             'value': 'Generate Figures'}
                                     ],
                                     value=default_options,
@@ -358,7 +358,7 @@ app.layout = dbc.Container(
                                             ),
                                 html.Hr(),
                                 html.H6(
-                                    children='Enter subset of categories to be used during PCA, UMAP, and XGBoost analysis (separate category IDs with a space). Leave blank to use all categories.'
+                                    children='Enter subset of categories for machine learning analysis (separate category IDs with a space). Leave blank to use all categories.'
                                 ),
                                 dcc.Input(id='PCA_filter', placeholder='e.g. 4 5 6', style={'width': '250px'}),
                                 html.Hr(),

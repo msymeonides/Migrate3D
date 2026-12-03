@@ -11,35 +11,35 @@ class TrackConfig:
     # =============================================================================
     # OUTPUT FILES
     # =============================================================================
-    output_tracks_file: str = 'synthetic-3D_segments.csv'
-    output_categories_file: str = 'synthetic-3D_categories.csv'
+    output_tracks_file: str = 'synthetic-3D-small_segments.csv'
+    output_categories_file: str = 'synthetic-3D-small_categories.csv'
 
     # =============================================================================
     # GENERATION PARAMETERS
     # =============================================================================
-    n_tracks: int = 40  # Number of tracks to generate per category
+    n_tracks: int = 100  # Number of tracks to generate per category
 
     # =============================================================================
     # 2D/3D CONFIGURATION
     # =============================================================================
     generate_3d: bool = True                            # Enable 3D coordinates
-    z_velocity_range: Tuple[float, float] = (0.1, 2.0)  # Z movement speed
-    z_jitter_range: Tuple[float, float] = (0.05, 0.5)   # Z velocity noise
+    z_velocity_range: Tuple[float, float] = (0.1, 4.0)  # Z movement speed
+    z_jitter_range: Tuple[float, float] = (0.05, 1.0)   # Z velocity noise
 
     # Z-axis scaling factors (only used when generate_3d=True)
-    z_movement_scale: float = 2.0  # Multiplier for all Z movements (higher = more vertical motion)
-    z_turn_scale: float = 2.0      # Multiplier for Z direction changes (higher = more 3D turning)
-    z_burst_scale: float = 2.0     # Multiplier for Z burst movements (higher = more vertical bursts)
+    z_movement_scale: float = 5.0  # Multiplier for all Z movements (higher = more vertical motion)
+    z_turn_scale: float = 5.0      # Multiplier for Z direction changes (higher = more 3D turning)
+    z_burst_scale: float = 5.0     # Multiplier for Z burst movements (higher = more vertical bursts)
 
     # =============================================================================
     # STANDARDIZATION CONTROLS - Override natural track characteristics
     # =============================================================================
     standardize_duration: bool = True
     standardize_path_length: bool = True
-    target_duration: Optional[int] = 150          # Target track duration (time steps)
+    target_duration: Optional[int] = 200          # Target track duration (time steps)
     target_path_length: Optional[float] = 500.0   # Target total distance traveled
-    duration_variation: float = 0.1               # ±10% variation around target_duration
-    path_length_variation: float = 0.1            # ±10% variation around target_path_length
+    duration_variation: float = 0.2               # ±10% variation around target_duration
+    path_length_variation: float = 0.2            # ±10% variation around target_path_length
 
     # =============================================================================
     # NATURAL TRACK GENERATION - Used when standardization is disabled
