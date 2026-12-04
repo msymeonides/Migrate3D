@@ -11,7 +11,7 @@ import threading
 import traceback
 
 from governor import migrate3D
-from shared_state import messages, thread_lock, get_progress, init_progress_tracker, is_aborted
+from shared_state import ML_METHODS, messages, thread_lock, get_progress, init_progress_tracker, is_aborted
 
 
 # Welcome to Migrate3D version 3.2 (December 2026), minor update.
@@ -25,18 +25,19 @@ parameters = {'arrest_limit': 3,    # Arrest limit
               'moving': 4,          # Minimum timepoints
               'contact_length': 12, # Contact length
               'arrested': 0.95,     # Maximum arrest coefficient
-              'min_maxeuclid': 0,   # Minimum Max. Euclidean filter
+              'min_maxeuclid': 3,   # Minimum Max. Euclidean filter
               'timelapse': 1,       # Timelapse interval
               'tau': 10,            # Maximum Tau value
+              'ml_correlation_threshold': 0.9,
               'savefile': '{:%Y-%m-%d}'.format(date.today()) + '_Migrate3D',
-              'multi_track': False,
-              'interpolate': False,
+              'multi_track': True,
+              'interpolate': True,
               'verbose': False,
               'contact': False,
               'contact_div_filter': False,
               'attractors': False,
               'helicity': False,
-              'generate_figures': False,
+              'generate_figures': True,
               'infile_categories': False, 'object_id_col_name': 'Parent ID', 'time_col_name': "Time",
               'x_col_name': 'X Coordinate', 'y_col_name': 'Y Coordinate', 'z_col_name': 'Z Coordinate',
               'object_id_2_col': 'ID', 'category_col': 'Category',
@@ -55,6 +56,8 @@ attract_params = {
 
 file_storing = {}
 autodetection_in_progress = {'detecting': False}
+parameter_input_style = {'width': '33.333%', 'boxSizing': 'border-box'}
+settings_button_style = {'maxWidth': '100%', 'padding': '0.25rem 0.75rem'}
 os.chdir(os.path.dirname(os.path.abspath(__file__)))
 
 UPLOAD_FOLDER_ROOT = os.path.join(os.getcwd(), 'uploads')
@@ -300,28 +303,40 @@ app.layout = dbc.Container(
                                 html.Div(html.H6('Set these values as desired (refer to README file). You can change the default values by editing the "parameters" section at the top of main.py.'),style={'marginLeft': '2%'}),
                                 html.Hr(),
                                 html.Div([html.H6(children=['Arrest limit (displacements below this value will be considered noise and not real movement)']),
-                                dcc.Input(id='arrest_limit', value=parameters['arrest_limit']),],style={'marginLeft': '5%'}),
+                                dcc.Input(id='arrest_limit', value=parameters['arrest_limit'], style=parameter_input_style),],style={'marginLeft': '5%'}),
                                 html.Hr(),
                                 html.Div([html.H6(children=['Minimum timepoints (objects must be moving for at least this many timepoints for its summary velocity/acceleration features to be reported)']),
-                                dcc.Input(id='moving', value=parameters['moving']),],style={'marginLeft': '5%'}),
+                                dcc.Input(id='moving', value=parameters['moving'], style=parameter_input_style),],style={'marginLeft': '5%'}),
                                 html.Hr(),
                                 html.Div([html.H6(children=['Contact length (if the distance between two objects is less than this, they will be considered to be in contact)']),
-                                dcc.Input(id='contact_length', value=parameters['contact_length']),],style={'marginLeft': '5%'}),
+                                dcc.Input(id='contact_length', value=parameters['contact_length'], style=parameter_input_style),],style={'marginLeft': '5%'}),
                                 html.Hr(),
                                 html.Div([html.H6(children=['Maximum arrest coefficient (objects with arrest coefficient above this value will be considered arrested)']),
-                                dcc.Input(id='arrested', value=parameters['arrested']),],style={'marginLeft': '5%'}),
+                                dcc.Input(id='arrested', value=parameters['arrested'], style=parameter_input_style),],style={'marginLeft': '5%'}),
                                 html.Hr(),
                                 html.Div([html.H6(children=['Minimum Max. Euclidean (objects whose value of Max. Euclidean is below this value will be removed from the dataset entirely)']),
-                                dcc.Input(id='min_maxeuclid', value=parameters['min_maxeuclid'], placeholder='Enter minimum Max. Euclidean value'),],style={'marginLeft': '5%'}),
+                                dcc.Input(id='min_maxeuclid', value=parameters['min_maxeuclid'], placeholder='Enter minimum Max. Euclidean value', style=parameter_input_style),],style={'marginLeft': '5%'}),
+                                html.Hr(),
+                                html.Div([
+                                    html.H6(html.Label(
+                                        'ML correlation threshold (features with Pearson correlation above this threshold will be grouped together for ML analysis)',
+                                        htmlFor='ml-correlation-threshold',
+                                    )),
+                                    dcc.Input(
+                                        id='ml-correlation-threshold',
+                                        value=parameters['ml_correlation_threshold'],
+                                        style=parameter_input_style,
+                                    ),
+                                ], style={'marginLeft': '5%'}),
                                 html.Hr(),
                                 html.H4('Autodetected parameters'),
                                 html.Div(html.H6('The timelapse interval and maximum tau value will be autodetected from the segments file immediately after it is loaded. Any value can be manually entered in case these are not detected correctly.'),style={'marginLeft': '2%'}),
                                 html.Hr(),
                                 html.Div([html.H6(children=['Timelapse interval']),
-                                dcc.Input(id='Timelapse', value=parameters['timelapse'], placeholder='Enter timelapse interval'),],style={'marginLeft': '5%'}),
+                                dcc.Input(id='Timelapse', value=parameters['timelapse'], placeholder='Enter timelapse interval', style=parameter_input_style),],style={'marginLeft': '5%'}),
                                 html.Hr(),
                                 html.Div([html.H6(children=['Maximum Tau value (Default: The maximum number of timepoints in the dataset)']),
-                                dcc.Input(id='tau', value=parameters['tau'], placeholder='Enter max. tau value'),],style={'marginLeft': '5%'}),
+                                dcc.Input(id='tau', value=parameters['tau'], placeholder='Enter max. tau value', style=parameter_input_style),],style={'marginLeft': '5%'}),
                                 html.Hr(),
                                 html.H4(children=['Options']),
                                 dcc.Checklist(
@@ -347,15 +362,38 @@ app.layout = dbc.Container(
                                     value=default_options,
                                     inputStyle={'width': '30px', 'height': '30px', 'marginRight': '5px',
                                                 'marginBottom': '5px', 'marginTop': '5px'},
-                                    labelStyle={'display': 'block', 'alignItems': 'center', 'marginLeft': '5%'}
+                                    style={'marginLeft': '5%'}
                                 ),
                                 html.Br(),
-                                html.Button('Open Attractors Parameters', id='toggle-attractor-settings', n_clicks=0,
-                                                style={
-                                                    'margin': '0 auto',
-                                                    'display': 'block'
-                                                }
+                                html.Div([
+                                    html.Button('Open Attractors Parameters', id='toggle-attractor-settings', n_clicks=0,
+                                                style=settings_button_style),
+                                    html.Button('Open ML Menu', id='toggle-ml-menu', n_clicks=0,
+                                                style=settings_button_style,
+                                                **{'aria-controls': 'ml-menu', 'aria-expanded': 'false'}),
+                                    html.Div(
+                                        html.Fieldset(
+                                            dcc.Checklist(
+                                                id='ml-methods',
+                                                options=[{'label': method, 'value': method} for method in ML_METHODS],
+                                                value=list(ML_METHODS),
+                                                inputStyle={'marginRight': '0.5rem'},
                                             ),
+                                            id='ml-methods-fieldset',
+                                        ),
+                                        id='ml-menu',
+                                        hidden=True,
+                                        style={
+                                            'position': 'absolute', 'top': '100%', 'right': 0, 'width': '50%',
+                                            'padding': '0.75rem', 'backgroundColor': 'white',
+                                            'color': '#212529', 'border': '1px solid #ccc',
+                                            'borderRadius': '4px', 'zIndex': 10,
+                                        },
+                                    ),
+                                ], style={
+                                    'display': 'grid', 'gridTemplateColumns': 'minmax(0, 1fr) minmax(0, 1fr)',
+                                    'gap': '0.75rem', 'position': 'relative', 'justifyItems': 'center',
+                                }),
                                 html.Hr(),
                                 html.H6(
                                     children='Enter subset of categories for machine learning analysis (separate category IDs with a space). Leave blank to use all categories.'
@@ -531,6 +569,16 @@ app.layout = dbc.Container(
 )
 
 
+def parse_ml_correlation_threshold(value):
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return parameters['ml_correlation_threshold']
+    try:
+        threshold = float(value)
+    except (TypeError, ValueError):
+        return None
+    return threshold if 0 <= threshold <= 1 else None
+
+
 def run_migrate_thread(args):
     (parent_id, time_for, x_for, y_for, z_for, timelapse, arrest_limit, moving,
      contact_length, arrested, min_maxeuclid, tau, options, savefile,
@@ -550,7 +598,8 @@ def run_migrate_thread(args):
             options is not None and "ContactDivFilter" in options
     )
     optional_flags = {
-        "xgb": parameters.get("infile_categories", False),
+        "ml_methods": parameters.get("ml_methods", ML_METHODS),
+        "xgb": parameters["infile_categories"],
         "contacts": True if options and "Contacts" in options else False,
         "attractors": True if options and "Attractors" in options else False,
         "helicity": True if options and "Helicity" in options else False,
@@ -610,6 +659,8 @@ def run_migrate_thread(args):
     Input('max_gaps', 'value'),
     Input('allowed_attractors', 'value'),
     Input('allowed_attracted', 'value'),
+    State('ml-methods', 'value'),
+    State('ml-correlation-threshold', 'value'),
     prevent_initial_call=True
 )
 def run_migrate(*vals):
@@ -619,10 +670,15 @@ def run_migrate(*vals):
      parent_id2, category_col_name, pca_filter,
      run_clicks, dist_thr, approach_ratio, min_proximity,
      time_persistence, max_gaps,
-     allowed_attractors, allowed_attracted) = vals
+     allowed_attractors, allowed_attracted, ml_methods, ml_correlation_threshold) = vals
 
     if run_clicks == 0:
         raise exceptions.PreventUpdate
+
+    threshold = parse_ml_correlation_threshold(ml_correlation_threshold)
+    if threshold is None:
+        raise exceptions.PreventUpdate
+    run_parameters = {**parameters, 'ml_methods': ml_methods or [], 'ml_correlation_threshold': threshold}
 
     if isinstance(pca_filter, str):
         pca_filter = pca_filter.strip()
@@ -675,7 +731,7 @@ def run_migrate(*vals):
         segments_filename,
         categories_filename,
         parent_id2, category_col_name,
-        parameters, pca_filter, attract_params
+        run_parameters, pca_filter, attract_params
     ]
     thread = threading.Thread(target=run_migrate_thread, args=(args,))
     thread.start()
@@ -955,6 +1011,16 @@ def toggle_attractor_settings(n_clicks):
 
 
 @app.callback(
+    Output('ml-menu', 'hidden'),
+    Output('toggle-ml-menu', 'aria-expanded'),
+    Input('toggle-ml-menu', 'n_clicks'),
+)
+def toggle_ml_menu(n_clicks):
+    is_open = bool(n_clicks and n_clicks % 2)
+    return not is_open, 'true' if is_open else 'false'
+
+
+@app.callback(
     [
         Output('Run_migrate', 'children'),
         Output('Run_migrate', 'style'),
@@ -984,14 +1050,18 @@ def toggle_attractor_settings(n_clicks):
         Output('max_gaps', 'disabled'),
         Output('allowed_attractors', 'disabled'),
         Output('allowed_attracted', 'disabled'),
+        Output('ml-methods-fieldset', 'disabled'),
+        Output('ml-correlation-threshold', 'disabled'),
         Output('options', 'style'),
     ],
-    [Input('Run_migrate', 'n_clicks'), Input('progress-bar', 'value'), Input('Timelapse', 'value'), Input('tau', 'value')],
+    [Input('Run_migrate', 'n_clicks'), Input('progress-bar', 'value'), Input('Timelapse', 'value'), Input('tau', 'value'),
+     Input('ml-correlation-threshold', 'value')],
     [State('parent_id', 'value'), State('time_formatting', 'value')],
     prevent_initial_call=True
 )
-def update_run_and_freeze(n_clicks, progress, timelapse_value, tau_value, id_col, time_col):
+def update_run_and_freeze(n_clicks, progress, timelapse_value, tau_value, ml_correlation_threshold, id_col, time_col):
     detecting = id_col and time_col and (timelapse_value is None or tau_value is None)
+    threshold_invalid = parse_ml_correlation_threshold(ml_correlation_threshold) is None
 
     if progress == 100 and n_clicks and n_clicks > 0:
         if is_aborted():
@@ -1025,7 +1095,7 @@ def update_run_and_freeze(n_clicks, progress, timelapse_value, tau_value, id_col
                 'cursor': 'pointer'
             }
         btn_disabled = True
-    elif n_clicks and n_clicks > 0:
+    elif n_clicks and n_clicks > 0 and not threshold_invalid:
         btn_text = "Running!"
         btn_style = {
             'fontSize': '2rem',
@@ -1041,8 +1111,8 @@ def update_run_and_freeze(n_clicks, progress, timelapse_value, tau_value, id_col
             'cursor': 'pointer'
         }
         btn_disabled = True
-    elif detecting:
-        btn_text = "Run Migrate3D"
+    elif detecting or threshold_invalid:
+        btn_text = "Enter a threshold from 0 to 1" if threshold_invalid else "Run Migrate3D"
         btn_style = {
             'fontSize': '2rem',
             'padding': '20px 40px',
@@ -1074,8 +1144,8 @@ def update_run_and_freeze(n_clicks, progress, timelapse_value, tau_value, id_col
         }
         btn_disabled = False
 
-    freeze = bool(n_clicks and n_clicks > 0)
-    freeze_outputs = [freeze] * 25
+    freeze = bool(n_clicks and n_clicks > 0 and not threshold_invalid)
+    freeze_outputs = [freeze] * 27
     formatting_style = {'pointerEvents': 'none', 'opacity': 0.5} if freeze else {}
 
     return [btn_text, btn_style, btn_disabled] + freeze_outputs + [formatting_style]
@@ -1088,10 +1158,10 @@ def update_run_and_freeze(n_clicks, progress, timelapse_value, tau_value, id_col
         Output('replicate-analysis-button', 'disabled'),
     ],
     [Input('replicate-analysis-button', 'n_clicks'), Input('progress-interval', 'n_intervals')],
-    [State('save_file', 'value')],
+    [State('save_file', 'value'), State('ml-correlation-threshold', 'value')],
     prevent_initial_call=True
 )
-def run_replicate_analysis(n_clicks, n_intervals, savefile):
+def run_replicate_analysis(n_clicks, n_intervals, savefile, ml_correlation_threshold):
     if n_clicks == 0:
         raise exceptions.PreventUpdate
 
@@ -1120,7 +1190,10 @@ def run_replicate_analysis(n_clicks, n_intervals, savefile):
                 import re
                 base_name = re.sub(r'-r\d+$', '', savefile)
                 input_pattern = f"{base_name}-r*_Results.xlsx"
-                superplots(input_pattern)
+                threshold = parse_ml_correlation_threshold(ml_correlation_threshold)
+                if threshold is None:
+                    raise ValueError('ML correlation threshold must be a number from 0 to 1.')
+                superplots(input_pattern, correlation_threshold=threshold)
                 with thread_lock:
                     messages.append("")
                     messages.append("Replicate analysis completed successfully!")

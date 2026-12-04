@@ -2,6 +2,10 @@ from datetime import datetime
 import threading
 
 
+EMBEDDING_METHODS = ("PCA", "UMAP", "Autoencoder", "t-SNE")
+ML_METHODS = (*EMBEDDING_METHODS, "XGBoost")
+
+
 class TimestampedMessageList(list):
     def __init__(self):
         super().__init__()
@@ -56,8 +60,9 @@ def init_progress_tracker(optional_flags):
     if optional_flags.get("helicity", False):
         steps.append("Helicity")
     steps.append("Summary")
-    steps.extend(["PCA", "UMAP", "Autoencoder", "t-SNE"])
-    if optional_flags.get("xgb", False):
+    ml_methods = optional_flags.get("ml_methods", ML_METHODS)
+    steps.extend(method for method in EMBEDDING_METHODS if method in ml_methods)
+    if optional_flags.get("xgb", False) and "XGBoost" in ml_methods:
         steps.append("XGB")
     if optional_flags.get("contacts", False):
         steps.append("Contacts")
@@ -84,6 +89,9 @@ def complete_progress_step(step_name):
 
 
 def update_progress():
+    if progress_steps.keys() <= completed_steps:
+        set_progress(100)
+        return
     total = sum(progress_steps.get(step, 0) for step in completed_steps)
     set_progress(total)
 

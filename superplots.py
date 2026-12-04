@@ -12,7 +12,7 @@ import os
 from replicate_pca import write_replicate_pca
 
 
-def superplots(input_pattern):
+def superplots(input_pattern, *, correlation_threshold):
     input_files = sorted(glob.glob(input_pattern))
 
     base_name = os.path.basename(input_files[0])
@@ -267,4 +267,5 @@ def superplots(input_pattern):
     wb.save(excel_output)
 
     pca_html = base_name.replace("_Results.xlsx", "_Figures_ML_PCA-Superplots.html")
-    write_replicate_pca(data, features, color_map, excel_output, pca_html)
+    write_replicate_pca(data, features, color_map, excel_output, pca_html,
+                         correlation_threshold=correlation_threshold)

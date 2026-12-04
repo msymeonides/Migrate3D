@@ -10,7 +10,7 @@ from summary_sheet import summary_sheet
 from generate_figures import save_all_figures
 from attractors import attract
 import contacts_parallel
-from shared_state import messages, thread_lock, set_abort_state, complete_progress_step
+from shared_state import ML_METHODS, messages, thread_lock, set_abort_state, complete_progress_step
 from calculations import calculations_parallel, concatenate_dataframes_memory_safe
 pd.set_option('future.no_silent_downcasting', True)
 
@@ -213,6 +213,10 @@ def migrate3D(parent_id, time_for, x_for, y_for, z_for, timelapse_interval, arre
                     arr_cats_filtered.append(row)
             arr_cats = np.array(arr_cats_filtered) if arr_cats_filtered else np.array([]).reshape(0, 2)
 
+        twodim_mode = arr_segments.shape[1] < 5 or bool(np.all(arr_segments[:, 4] == 0))
+        ml_methods = parameters.get('ml_methods', ML_METHODS)
+        attract_settings = parameters['attract_params'] or {}
+
         settings = [
             ('Segments file', segments_file_display),
             ('Categories file', categories_file_name),
@@ -224,13 +228,38 @@ def migrate3D(parent_id, time_for, x_for, y_for, z_for, timelapse_interval, arre
             ('Timelapse interval', timelapse_interval),
             ('Max. Tau', parameters['tau']),
             ('Multitracking', parameters['multi_track']),
-            ('Interpolation', parameters['interpolate'])
+            ('Interpolation', parameters['interpolate']),
+            ('Save results as', parameters['savefile']),
+            ('Segments object ID column', parameters['object_id_col_name']),
+            ('Time column', parameters['time_col_name']),
+            ('X coordinate column', parameters['x_col_name']),
+            ('Y coordinate column', parameters['y_col_name']),
+            ('Z coordinate column', parameters['z_col_name'] if parameters['z_col_name'] is not None else 'None'),
+            ('Analysis dimensions', '2D' if twodim_mode else '3D'),
+            ('Categories object ID column',
+             parameters['object_id_2_col'] if categories_dataframe is not None else 'Not applicable'),
+            ('Category column',
+             parameters['category_col'] if categories_dataframe is not None else 'Not applicable'),
+            ('Verbose', parameters['verbose']),
+            ('Contacts', parameters['contact']),
+            ('Dividing Contacts Filter', parameters['contact_div_filter']),
+            ('Attractors', parameters['attractors']),
+            ('Helicity', parameters['helicity']),
+            ('Generate Figures', parameters['generate_figures']),
+            ('ML methods selected', ', '.join(method for method in ML_METHODS if method in ml_methods) or 'None'),
+            ('ML category subset', ' '.join(map(str, pca_filter or [])) or 'All categories'),
+            ('ML correlation threshold', parameters.get('ml_correlation_threshold')),
+            ('Attractor distance threshold', attract_settings.get('distance_threshold')),
+            ('Attractor approach ratio', attract_settings.get('approach_ratio')),
+            ('Attractor minimum proximity', attract_settings.get('min_proximity')),
+            ('Attractor time persistence', attract_settings.get('time_persistence')),
+            ('Attractor maximum gaps', attract_settings.get('max_gaps')),
+            ('Allowed attractor categories',
+             ' '.join(map(str, attract_settings.get('allowed_attractor_types') or [])) or 'All categories'),
+            ('Allowed attracted categories',
+             ' '.join(map(str, attract_settings.get('allowed_attracted_types') or [])) or 'All categories'),
         ]
         df_settings = pd.DataFrame(settings, columns=['Parameter', 'Value'])
-
-        twodim_mode = False
-        if arr_segments.shape[1] < 5 or np.all(arr_segments[:, 4] == 0):
-            twodim_mode = True
 
         df_contacts_summary = None
         df_contacts_per_category = None
@@ -444,6 +473,8 @@ def migrate3D(parent_id, time_for, x_for, y_for, z_for, timelapse_interval, arre
 
         with pd.ExcelWriter(savepath, engine='xlsxwriter', engine_kwargs={'options': {'zip64': True}}) as workbook:
             df_settings.to_excel(workbook, sheet_name='Settings', index=False)
+            workbook.sheets['Settings'].set_column('A:A', 32)
+            workbook.sheets['Settings'].set_column('B:B', 60)
             df_runtime_log.to_excel(workbook, sheet_name='Runtime Log', index=False)
             if not df_removed.empty:
                 df_removed.to_excel(workbook, sheet_name='Removed Objects', index=False)

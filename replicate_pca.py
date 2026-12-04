@@ -120,7 +120,7 @@ def plot_pca_superplots(scores, medians, axes, color_map, filename):
     fig.write_html(filename)
 
 
-def write_replicate_pca(data, features, color_map, excel_output, html_output):
+def write_replicate_pca(data, features, color_map, excel_output, html_output, *, correlation_threshold):
     data = data.assign(Category=data['Category'].astype('string'))
     # Omit features unavailable in an entire replicate so a workbook from an older
     # run does not silently disappear from the pooled fit.
@@ -131,7 +131,8 @@ def write_replicate_pca(data, features, color_map, excel_output, html_output):
     mapping = {}
     if common_features:
         processed, _, mapping, _ = preprocess_features_with_variance_filter(
-            inputs[['Object ID', 'Category', *common_features]], analysis_type='Pooled replicate PCA'
+            inputs[['Object ID', 'Category', *common_features]], analysis_type='Pooled replicate PCA',
+            correlation_threshold=correlation_threshold,
         )
 
     notes = [

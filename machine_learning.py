@@ -1,4 +1,5 @@
 import itertools
+from functools import partial
 import logging
 import warnings
 import numpy as np
@@ -19,7 +20,7 @@ import xgboost.sklearn as xgb
 from xgboost import XGBClassifier
 
 from msd_parallel import TRACK_MSD_SLOPE
-from shared_state import messages, thread_lock, complete_progress_step
+from shared_state import EMBEDDING_METHODS, ML_METHODS, messages, thread_lock, complete_progress_step
 
 
 class XGBAbortException(Exception):
@@ -31,7 +32,6 @@ min_required_xgb = 10           # Minimum number of samples for XGBoost
 min_required_train_test = 20    # Minimum for using Train-Test Split method in XGBoost
 test_size = 0.3                 # Proportion of data to use for testing when using Train-Test Split method in XGBoost
 variance_threshold = 0.01       # Threshold for near-zero variance feature removal
-correlation_threshold = 0.98    # Pearson correlation threshold. Features with correlation above this threshold will be grouped together.
 random_seed = 42                # Random seed for reproducibility
 
 
@@ -235,7 +235,7 @@ def fill_missing_msd_slope(train, test=None):
     return train, test
 
 
-def preprocess_features_with_variance_filter(df, writer=None, analysis_type=""):
+def preprocess_features_with_variance_filter(df, writer=None, analysis_type="", *, correlation_threshold):
     df_features = df.drop(['Object ID', 'Category'], axis=1)
     categories = df['Category']
     object_ids = df['Object ID']
@@ -1032,7 +1032,8 @@ def tsne_embedding(df_selected, df_processed, savefile):
     model = TSNE(n_components=2, perplexity=perplexity, init=init, learning_rate='auto',
                  random_state=random_seed, n_jobs=1)
     values = model.fit_transform(df_processed.to_numpy())
-    scores = embedding_scores(df_selected, df_processed.index, values, ['TSNE1', 'TSNE2'])
+    axes = ['TSNE1', 'TSNE2']
+    scores = embedding_scores(df_selected, df_processed.index, values, axes)
     evaluation_sizes = sorted({min(k, n_tracks - 1) for k in (15, 30)})
     reference = NearestNeighbors(n_neighbors=max(evaluation_sizes)).fit(df_processed).kneighbors(
         return_distance=False
@@ -1047,16 +1048,18 @@ def tsne_embedding(df_selected, df_processed, savefile):
         'Random seed': model.random_state,
         'Overlap evaluation neighbors': ', '.join(map(str, evaluation_sizes)),
         'Mean neighborhood overlap': umap_neighbor_overlap(values, reference, evaluation_sizes),
+        'Category tests': 'Exploratory tests of individual embedding coordinates',
     }
     with pd.ExcelWriter(f'{savefile}_ML_tSNE.xlsx', engine='xlsxwriter') as writer:
         scores.to_excel(writer, sheet_name='t-SNE scores', index=False)
+        write_embedding_tests(scores, axes, writer)
         pd.DataFrame(settings.items(), columns=['Setting', 'Value']).to_excel(
             writer, sheet_name='t-SNE settings', index=False
         )
     return scores
 
 
-def preprocess_feature_split(train, test):
+def preprocess_feature_split(train, test, correlation_threshold):
     # Fit the slope imputation on the training tracks only.
     log_train, log_test = fill_missing_msd_slope(log_transform_features(train), log_transform_features(test))
     scaler = StandardScaler().fit(log_train)
@@ -1088,40 +1091,30 @@ def fit_autoencoder(values, n_components):
         return model.fit(values, values)
 
 
-def autoencoder_pca_comparison(raw_features, n_components):
-    ae_column, pca_column = 'Held-out autoencoder RMSE', 'Held-out PCA RMSE'
-    errors = pd.DataFrame(index=raw_features.index, columns=['Fold', ae_column, pca_column], dtype=float)
-    folds = []
+def autoencoder_cross_validation(raw_features, n_components, correlation_threshold):
+    error_column = 'Held-out autoencoder RMSE'
+    errors = pd.DataFrame(index=raw_features.index, columns=['Fold', error_column], dtype=float)
+    capped_folds = []
     splitter = KFold(n_splits=5, shuffle=True, random_state=random_seed)
     for fold, (train_rows, test_rows) in enumerate(splitter.split(raw_features), 1):
-        train, test = preprocess_feature_split(raw_features.iloc[train_rows], raw_features.iloc[test_rows])
+        train, test = preprocess_feature_split(raw_features.iloc[train_rows], raw_features.iloc[test_rows],
+                                              correlation_threshold)
         varying = train.columns[train.var(ddof=0) > np.finfo(float).eps]
         test_index = raw_features.index[test_rows]
         errors.loc[test_index, 'Fold'] = fold
-        details = {'Fold': fold, 'Training tracks': len(train_rows), 'Test tracks': len(test_rows),
-                   'Features': len(varying)}
         if len(varying) < 2:
-            details['Status'] = 'Skipped: fewer than two varying features in training data'
-        else:
-            dimensions = min(n_components, len(varying) - 1)
-            x_train, x_test = train[varying].to_numpy(), test[varying].to_numpy()
-            ae = fit_autoencoder(x_train, dimensions)
-            pca_model = PCA(n_components=dimensions).fit(x_train)
-            pca_reconstruction = pca_model.inverse_transform(pca_model.transform(x_test))
-            ae_error = np.sqrt(np.mean((x_test - ae.predict(x_test)) ** 2, axis=1))
-            pca_error = np.sqrt(np.mean((x_test - pca_reconstruction) ** 2, axis=1))
-            errors.loc[test_index, [ae_column, pca_column]] = np.column_stack((ae_error, pca_error))
-            details.update({'Dimensions': dimensions, 'Training epochs': ae.n_iter_,
-                            'Epoch limit reached': ae.n_iter_ >= ae.max_iter, 'Final training loss': ae.loss_,
-                            'Mean autoencoder RMSE': ae_error.mean(),
-                            'Mean PCA RMSE': pca_error.mean()})
-        folds.append(details)
-    folds.append({'Fold': 'Overall', 'Test tracks': errors[ae_column].count(),
-                  'Mean autoencoder RMSE': errors[ae_column].mean(), 'Mean PCA RMSE': errors[pca_column].mean()})
-    return errors, pd.DataFrame(folds)
+            continue
+
+        dimensions = min(n_components, len(varying) - 1)
+        x_train, x_test = train[varying].to_numpy(), test[varying].to_numpy()
+        model = fit_autoencoder(x_train, dimensions)
+        if model.n_iter_ >= model.max_iter:
+            capped_folds.append(str(fold))
+        errors.loc[test_index, error_column] = np.sqrt(np.mean((x_test - model.predict(x_test)) ** 2, axis=1))
+    return errors, capped_folds
 
 
-def autoencoder_embedding(df_selected, df_processed, savefile):
+def autoencoder_embedding(df_selected, df_processed, savefile, correlation_threshold):
     varying = df_processed.columns[df_processed.var(ddof=0) > np.finfo(float).eps]
     if len(df_processed) < 12 or len(varying) < 2:
         with thread_lock:
@@ -1139,10 +1132,9 @@ def autoencoder_embedding(df_selected, df_processed, savefile):
 
     residual = values - model.predict(values)
     raw_features = df_selected.loc[df_processed.index].drop(columns=['Object ID', 'Category'])
-    errors, comparison = autoencoder_pca_comparison(raw_features, n_components)
+    errors, capped_folds = autoencoder_cross_validation(raw_features, n_components, correlation_threshold)
     full_hit_limit = model.n_iter_ >= model.max_iter
-    fold_hit_limit = comparison.get('Epoch limit reached', pd.Series(False, index=comparison.index)).eq(True)
-    capped_folds = ', '.join(str(fold) for fold in comparison.loc[fold_hit_limit, 'Fold'])
+    capped_folds = ', '.join(capped_folds)
     track_errors = scores[['Object ID', 'Category']].join(errors.reset_index(drop=True))
     track_errors['Full-fit autoencoder RMSE'] = np.sqrt(np.mean(residual ** 2, axis=1))
     track_errors = track_errors.sort_values('Held-out autoencoder RMSE', ascending=False)
@@ -1158,12 +1150,15 @@ def autoencoder_embedding(df_selected, df_processed, savefile):
         'CV folds reaching epoch limit': capped_folds or 'None',
         'Validation': 'Five-fold track-level CV with preprocessing fitted within each fold',
         'Error units': 'Transformed and scaled summary features after correlated-feature aggregation',
+        'Track reconstruction': 'Lower held-out RMSE means better reconstruction for a track excluded from that fit.',
+        'Feature reconstruction': 'Lower full-fit MAE or RMSE means better reconstruction of that input feature across tracks.',
+        'Category tests': 'Exploratory tests of individual embedding coordinates',
     }
     with pd.ExcelWriter(f'{savefile}_ML_Autoencoder.xlsx', engine='xlsxwriter') as writer:
         scores.to_excel(writer, sheet_name='AE scores', index=False)
+        write_embedding_tests(scores, axes, writer)
         track_errors.to_excel(writer, sheet_name='Track reconstruction', index=False)
         feature_errors.to_excel(writer, sheet_name='Feature reconstruction', index=False)
-        comparison.to_excel(writer, sheet_name='PCA comparison', index=False)
         pd.DataFrame(settings.items(), columns=['Setting', 'Value']).to_excel(
             writer, sheet_name='Autoencoder settings', index=False
         )
@@ -1177,21 +1172,29 @@ def autoencoder_embedding(df_selected, df_processed, savefile):
     return scores
 
 
-def run_xgb_features(df, savefile, verbose):
+def run_xgb_features(df, savefile, verbose, correlation_threshold):
     selected, _, _ = prepare_data_for_analysis(df, min_required_xgb)
     if selected is None or selected['Category'].nunique() < 2:
         return
     if verbose:
         with pd.ExcelWriter(f'{savefile}_ML_XGB-Features_Verbose.xlsx', engine='xlsxwriter') as writer:
-            features, categories, _, _ = preprocess_features_with_variance_filter(selected, writer, "XGBoost")
+            features, categories, _, _ = preprocess_features_with_variance_filter(
+                selected, writer, "XGBoost", correlation_threshold=correlation_threshold)
     else:
-        features, categories, _, _ = preprocess_features_with_variance_filter(selected, None, "XGBoost")
+        features, categories, _, _ = preprocess_features_with_variance_filter(
+            selected, None, "XGBoost", correlation_threshold=correlation_threshold)
 
     if not features.empty and categories.nunique() >= 2:
         return xgboost(selected, savefile, features, categories)
 
 
 def ml_analysis(df_sum, parameters, savefile):
+    ml_methods = parameters.get('ml_methods', ML_METHODS)
+    embeddings_selected = any(method in ml_methods for method in EMBEDDING_METHODS)
+    run_xgboost = 'XGBoost' in ml_methods and parameters.get('infile_categories', True)
+    if not embeddings_selected and not run_xgboost:
+        return None, None, None, None
+
     with thread_lock:
         messages.append("Starting machine learning analysis...")
     tic = time.time()
@@ -1207,41 +1210,37 @@ def ml_analysis(df_sum, parameters, savefile):
     df_selected = apply_category_filter(df_sum, parameters.get('pca_filter'))
 
     verbose = parameters.get('verbose', False)
+    correlation_threshold = parameters['ml_correlation_threshold']
     processed = pd.DataFrame()
     if not df_selected.empty:
-        if verbose:
-            with pd.ExcelWriter(f'{savefile}_ML_PCA_Verbose.xlsx', engine='xlsxwriter') as writer:
-                processed, _, _, _ = preprocess_features_with_variance_filter(df_selected, writer, "Embedding")
+        if verbose and embeddings_selected:
+            analysis_name = 'PCA' if 'PCA' in ml_methods else 'Embedding'
+            with pd.ExcelWriter(f'{savefile}_ML_{analysis_name}_Verbose.xlsx', engine='xlsxwriter') as writer:
+                processed, _, _, _ = preprocess_features_with_variance_filter(
+                    df_selected, writer, "Embedding", correlation_threshold=correlation_threshold)
         else:
-            processed, _, _, _ = preprocess_features_with_variance_filter(df_selected, None, "Embedding")
+            processed, _, _, _ = preprocess_features_with_variance_filter(
+                df_selected, None, "Embedding", correlation_threshold=correlation_threshold)
 
-    df_pcscores = df_umap = df_autoencoder = df_tsne = None
     has_varying_features = not processed.empty and (processed.var(ddof=0) > np.finfo(float).eps).any()
-    if not has_varying_features:
+    if embeddings_selected and not has_varying_features:
         with thread_lock:
             messages.append("Embedding analyses skipped: no varying features remain after preprocessing.")
-    else:
-        df_pcscores = run_ml_stage("PCA", pca, df_selected, processed, savefile)
-    complete_progress_step("PCA")
+    scores = dict.fromkeys(EMBEDDING_METHODS)
+    autoencoder = partial(autoencoder_embedding, correlation_threshold=correlation_threshold)
+    for method, operation in (('PCA', pca), ('UMAP', umap_embedding),
+                              ('Autoencoder', autoencoder), ('t-SNE', tsne_embedding)):
+        if method in ml_methods:
+            if has_varying_features:
+                scores[method] = run_ml_stage(method, operation, df_selected, processed, savefile)
+            complete_progress_step(method)
 
-    if has_varying_features:
-        df_umap = run_ml_stage("UMAP", umap_embedding, df_selected, processed, savefile)
-    complete_progress_step("UMAP")
-
-    if has_varying_features:
-        df_autoencoder = run_ml_stage("Autoencoder", autoencoder_embedding, df_selected, processed, savefile)
-    complete_progress_step("Autoencoder")
-
-    if has_varying_features:
-        df_tsne = run_ml_stage("t-SNE", tsne_embedding, df_selected, processed, savefile)
-    complete_progress_step("t-SNE")
-
-    if parameters.get('infile_categories', True):
+    if run_xgboost:
         valid_tracks = df_selected.loc[processed.index]
         counts = df_selected['Category'].value_counts()
         eligible = counts[counts >= min_required_xgb].index
         if valid_tracks.loc[valid_tracks['Category'].isin(eligible), 'Category'].nunique() >= 2:
-            run_ml_stage("XGBoost", run_xgb_features, df_selected, savefile, verbose)
+            run_ml_stage("XGBoost", run_xgb_features, df_selected, savefile, verbose, correlation_threshold)
         else:
             with thread_lock:
                 messages.append("XGBoost skipped: fewer than two eligible categories remain.")
@@ -1250,4 +1249,4 @@ def ml_analysis(df_sum, parameters, savefile):
     with thread_lock:
         messages.append(f"Machine learning analysis done in {int(time.time() - tic)} seconds.")
         messages.append('')
-    return df_pcscores, df_umap, df_autoencoder, df_tsne
+    return scores['PCA'], scores['UMAP'], scores['Autoencoder'], scores['t-SNE']
