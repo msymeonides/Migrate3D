@@ -9,12 +9,14 @@ import glob
 import re
 import os
 
+from replicate_pca import write_replicate_pca
+
 
 def superplots(input_pattern):
     input_files = sorted(glob.glob(input_pattern))
 
     base_name = os.path.basename(input_files[0])
-    base_name = re.sub(r"-r\d+", "", base_name)
+    base_name = re.sub(r"-r\d+(?=_Results\.xlsx$)", "", base_name, flags=re.IGNORECASE)
     html_output = base_name.replace("_Results.xlsx", "_Figures-Superplots.html")
     excel_output = base_name.replace("_Results.xlsx", "_Replicate-Stats.xlsx")
 
@@ -29,7 +31,7 @@ def superplots(input_pattern):
             print(f"Skipping {file}: {e}")
             continue
 
-        match = re.search(r"r(\d+)", os.path.basename(file), re.IGNORECASE)
+        match = re.search(r"-r(\d+)(?=_Results\.xlsx$)", os.path.basename(file), re.IGNORECASE)
         if match:
             rep_name = f"R{match.group(1)}"
         else:
@@ -263,3 +265,6 @@ def superplots(input_pattern):
         prev_feature = feature
 
     wb.save(excel_output)
+
+    pca_html = base_name.replace("_Results.xlsx", "_Figures-PCA-Superplots.html")
+    write_replicate_pca(data, features, color_map, excel_output, pca_html)

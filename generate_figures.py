@@ -1469,7 +1469,7 @@ def save_all_figures(df_sum, df_segments, df_pca, df_msd, df_msd_loglogfits, df_
         axes = [column for column in scores if column.startswith(prefix)]
         violin, biplots, scatter_3d = embedding_figures(
             scores, axes[:4], color_map=embedding_colors,
-            distribution_axes=axes if method == 'PCA' else None
+            distribution_axes=axes
         )
         panels = [('2D scatter plots', biplots), ('Distributions', violin), ('3D scatter plots', scatter_3d)]
         groups = []

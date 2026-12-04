@@ -1,8 +1,10 @@
 import itertools
 import logging
+import warnings
 import numpy as np
 import pandas as pd
 from sklearn.decomposition import PCA
+from sklearn.exceptions import ConvergenceWarning
 from sklearn.feature_selection import VarianceThreshold
 from sklearn.metrics import accuracy_score, classification_report
 from sklearn.model_selection import KFold, train_test_split, RandomizedSearchCV, StratifiedKFold
@@ -902,77 +904,82 @@ def umap_neighbor_overlap(coordinates, reference_neighbors, evaluation_sizes):
     return np.mean(matched_totals / (len(coordinates) * np.asarray(evaluation_sizes)))
 
 
-def tune_umap_plot(features, max_components):
+def tune_umap_plot(features):
     n_tracks = len(features)
-    # Use broader neighborhoods for the plots to preserve structure beyond small local groups.
-    neighbor_counts = sorted({min(k, n_tracks - 1) for k in (15, 30, 50, 75)})
+    neighbor_counts = sorted({min(k, n_tracks - 1) for k in (15, 30, 50)})
     evaluation_sizes = sorted({min(k, (n_tracks - 1) // 4) for k in (15, 50)})
     reference_neighbors = (
         NearestNeighbors(n_neighbors=max(evaluation_sizes))
         .fit(features)
         .kneighbors(return_distance=False)
     )
-    seeds = (random_seed, random_seed + 1)
-    tolerance = 0.01
-    selection_score = 'Worst-seed biplot overlap'
+    minimum_gain = 0.01
+    score_column = '2D neighbor overlap'
+    baseline_score = np.nan
+    best_score = -np.inf
+    winner = None
     trials = []
     with thread_lock:
-        messages.append(f"Tuning the UMAP plot on all {n_tracks} usable tracks...")
-    for components, neighbors, min_dist in itertools.product(range(2, max_components + 1), neighbor_counts, (0.1, 0.4)):
+        messages.append(f"Tuning the 2D UMAP plot with {len(neighbor_counts)} settings "
+                        f"on all {n_tracks} usable tracks...")
+    for i, neighbors in enumerate(neighbor_counts):
         trial = {
-            'Components': components,
+            'Components': 2,
             'Neighbors': neighbors,
-            'Minimum distance': min_dist,
-            'Default': components == max_components and neighbors == min(15, n_tracks - 1) and min_dist == 0.1,
+            'Minimum distance': 0.1,
+            'Default': i == 0,
             'Selected': False,
+            score_column: np.nan,
         }
-        try:
-            biplot_scores = []
-            full_scores = []
-            axis_pairs = tuple(itertools.combinations(range(components), 2))
-            for seed in seeds:
-                model = make_umap(features, n_components=components, n_neighbors=neighbors, min_dist=min_dist, seed=seed)
-                embedding = model.fit_transform(features)
-                # Score every pair of axes that the exported plots will show.
-                biplot_scores.append(np.mean([
-                    umap_neighbor_overlap(embedding[:, pair], reference_neighbors, evaluation_sizes)
-                    for pair in axis_pairs
-                ]))
-                full_scores.append(
-                    biplot_scores[-1] if components == 2
-                    else umap_neighbor_overlap(embedding, reference_neighbors, evaluation_sizes)
-                )
-            trial.update({
-                'Mean biplot overlap': np.mean(biplot_scores),
-                selection_score: min(biplot_scores),
-                'Mean full-embedding overlap': np.mean(full_scores),
-            })
-        except (ValueError, RuntimeError) as error:
-            trial.update({selection_score: np.nan, 'Error': str(error)})
         trials.append(trial)
+        try:
+            model = make_umap(features, n_components=2, n_neighbors=neighbors)
+            values = model.fit_transform(features)
+            if not np.isfinite(values).all():
+                raise ValueError('UMAP returned non-finite coordinates.')
+        except (ValueError, RuntimeError) as error:
+            trial['Error'] = str(error)
+            continue
 
-    trials = pd.DataFrame(trials)
-    within_tolerance = trials[trials[selection_score] >= trials[selection_score].max() - tolerance]
-    choice = {}
-    if not within_tolerance.empty:
-        selected = within_tolerance.sort_values(
-            ['Components', selection_score, 'Mean biplot overlap', 'Default'],
-            ascending=[True, False, False, False],
-        ).iloc[0]
-        trials.loc[selected.name, 'Selected'] = True
-        choice = {
-            'n_components': int(selected['Components']),
-            'n_neighbors': int(selected['Neighbors']),
-            'min_dist': float(selected['Minimum distance']),
-        }
+        if winner is None:
+            winner = (i, model, values)
+        try:
+            score = umap_neighbor_overlap(values, reference_neighbors, evaluation_sizes)
+            trial[score_column] = score
+        except (ValueError, RuntimeError) as error:
+            trial['Error'] = str(error)
+            continue
+
+        if i == 0:
+            baseline_score = score
+        elif np.isfinite(baseline_score) and score < baseline_score + minimum_gain:
+            continue
+        if score > best_score:
+            best_score = score
+            winner = (i, model, values)
+
+    if winner is None:
+        errors = '; '.join(f"{trial['Neighbors']} neighbors: {trial['Error']}" for trial in trials)
+        raise RuntimeError(f'All 2D UMAP candidates failed: {errors}')
+    selected, model, values = winner
+    trials[selected]['Selected'] = True
+    if not np.isfinite(best_score):
+        selection = 'First successful fit (no valid overlap scores)'
+    elif selected == 0:
+        selection = 'Baseline retained'
+    elif not np.isfinite(baseline_score):
+        selection = 'Best scored fit (baseline unavailable)'
+    else:
+        selection = 'Broader neighborhood improved overlap'
     metadata = {
+        'Parameter selection': selection,
         'Tuning tracks': n_tracks,
-        'Tuning selection metric': 'Worst-seed mean fraction of neighbors retained across the biplots',
+        'Tuning selection metric': 'Mean fraction of input neighbors retained in the 2D plot',
         'Overlap evaluation neighbors': ', '.join(map(str, evaluation_sizes)),
-        'Tuning seeds': ', '.join(map(str, seeds)),
-        'Overlap tolerance for fewer components': tolerance,
+        'Tuning seed': random_seed,
+        'Minimum absolute overlap gain over baseline': minimum_gain,
     }
-    return choice, trials, metadata
+    return model, values, pd.DataFrame(trials), metadata
 
 
 def umap_embedding(df_selected, df_processed, savefile):
@@ -981,19 +988,17 @@ def umap_embedding(df_selected, df_processed, savefile):
             messages.append("UMAP requires at least three usable tracks.")
         return None
 
-    model = make_umap(df_processed)
     trials = None
     if len(df_processed) >= 12:
-        choice, trials, tuning_settings = tune_umap_plot(df_processed, model.n_components)
-        model.set_params(**choice)
-        tuning_settings['Parameter selection'] = 'Optimized' if choice else 'Defaults (no valid tuning results)'
+        model, values, trials, tuning_settings = tune_umap_plot(df_processed)
     else:
-        tuning_settings = {'Parameter selection': 'Defaults (fewer than 12 usable tracks)'}
+        model = make_umap(df_processed, n_components=2)
+        values = model.fit_transform(df_processed)
+        tuning_settings = {'Parameter selection': '2D baseline (fewer than 12 usable tracks)'}
     with thread_lock:
         messages.append(f"UMAP plot settings: {tuning_settings['Parameter selection']}, "
                         f"{model.n_components} dimensions, {model.n_neighbors} neighbors, "
                         f"minimum distance {model.min_dist:g}.")
-    values = model.fit_transform(df_processed)
     axes = [f'UMAP{i + 1}' for i in range(model.n_components)]
     scores = embedding_scores(df_selected, df_processed.index, values, axes)
     settings = {
@@ -1058,7 +1063,11 @@ def fit_autoencoder(values, n_components):
         max_iter=800,
         random_state=random_seed,
     )
-    return model.fit(values, values)
+    # Report the epoch cap with the affected fit and its reconstruction error.
+    with warnings.catch_warnings():
+        warnings.filterwarnings('ignore', message=r'Stochastic Optimizer: Maximum iterations ',
+                                category=ConvergenceWarning)
+        return model.fit(values, values)
 
 
 def autoencoder_pca_comparison(raw_features, n_components):
@@ -1085,6 +1094,7 @@ def autoencoder_pca_comparison(raw_features, n_components):
             pca_error = np.sqrt(np.mean((x_test - pca_reconstruction) ** 2, axis=1))
             errors.loc[test_index, [ae_column, pca_column]] = np.column_stack((ae_error, pca_error))
             details.update({'Dimensions': dimensions, 'Training epochs': ae.n_iter_,
+                            'Epoch limit reached': ae.n_iter_ >= ae.max_iter, 'Final training loss': ae.loss_,
                             'Mean autoencoder RMSE': ae_error.mean(),
                             'Mean PCA RMSE': pca_error.mean()})
         folds.append(details)
@@ -1112,6 +1122,9 @@ def autoencoder_embedding(df_selected, df_processed, savefile):
     residual = values - model.predict(values)
     raw_features = df_selected.loc[df_processed.index].drop(columns=['Object ID', 'Category'])
     errors, comparison = autoencoder_pca_comparison(raw_features, n_components)
+    full_hit_limit = model.n_iter_ >= model.max_iter
+    fold_hit_limit = comparison.get('Epoch limit reached', pd.Series(False, index=comparison.index)).eq(True)
+    capped_folds = ', '.join(str(fold) for fold in comparison.loc[fold_hit_limit, 'Fold'])
     track_errors = scores[['Object ID', 'Category']].join(errors.reset_index(drop=True))
     track_errors['Full-fit autoencoder RMSE'] = np.sqrt(np.mean(residual ** 2, axis=1))
     track_errors = track_errors.sort_values('Held-out autoencoder RMSE', ascending=False)
@@ -1123,6 +1136,8 @@ def autoencoder_embedding(df_selected, df_processed, savefile):
     settings = {
         'Tracks': len(values), 'Input features': len(varying), 'Latent dimensions': n_components,
         'Training epochs': model.n_iter_, 'Epoch limit': model.max_iter, 'Random seed': random_seed,
+        'Full fit reached epoch limit': full_hit_limit, 'Full-fit final training loss': model.loss_,
+        'CV folds reaching epoch limit': capped_folds or 'None',
         'Validation': 'Five-fold track-level CV with preprocessing fitted within each fold',
         'Error units': 'Transformed and scaled summary features after correlated-feature aggregation',
     }
@@ -1135,6 +1150,12 @@ def autoencoder_embedding(df_selected, df_processed, savefile):
             writer, sheet_name='Autoencoder settings', index=False
         )
     with thread_lock:
+        affected = ['full fit'] if full_hit_limit else []
+        if capped_folds:
+            affected.append(f'CV folds {capped_folds}')
+        if affected:
+            messages.append(f"Autoencoder reached {model.max_iter} epochs in {' and '.join(affected)}. "
+                            "See the Autoencoder workbook for reconstruction errors.")
         messages.append(f'Autoencoder done with {n_components} latent dimensions.')
     return scores
 
