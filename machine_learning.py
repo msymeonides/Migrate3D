@@ -6,6 +6,7 @@ import pandas as pd
 from sklearn.decomposition import PCA
 from sklearn.exceptions import ConvergenceWarning
 from sklearn.feature_selection import VarianceThreshold
+from sklearn.manifold import TSNE
 from sklearn.metrics import accuracy_score, classification_report
 from sklearn.model_selection import KFold, train_test_split, RandomizedSearchCV, StratifiedKFold
 from sklearn.neighbors import NearestNeighbors
@@ -28,23 +29,33 @@ class XGBAbortException(Exception):
 min_required_group_test = 5     # Minimum number of samples per tested category
 min_required_xgb = 10           # Minimum number of samples for XGBoost
 min_required_train_test = 20    # Minimum for using Train-Test Split method in XGBoost
-test_size = 0.4                 # Proportion of data to use for testing when using Train-Test Split method in XGBoost
+test_size = 0.3                 # Proportion of data to use for testing when using Train-Test Split method in XGBoost
 variance_threshold = 0.01       # Threshold for near-zero variance feature removal
-correlation_threshold = 0.95    # Pearson correlation threshold. Features with correlation above this threshold will be grouped together.
+correlation_threshold = 0.98    # Pearson correlation threshold. Features with correlation above this threshold will be grouped together.
 random_seed = 42                # Random seed for reproducibility
 
 
-def safe_ml_operation(operation_func, error_step=None, *args, **kwargs):
+def run_ml_stage(label, operation, *args):
+    start = f"Starting {label}..."
+    with thread_lock:
+        line = len(messages)
+        messages.append(start)
+
     try:
-        return operation_func(*args, **kwargs)
+        result = operation(*args)
+        status = "Skipped." if result is None else f"{label} done."
     except XGBAbortException:
+        with thread_lock:
+            messages[line] = f"{start} Aborted."
         raise
     except Exception as error:
-        logging.exception("%s analysis failed", operation_func.__name__)
-        with thread_lock:
-            messages.append(f"{error_step or operation_func.__name__} analysis failed: {error}")
-        if error_step:
-            complete_progress_step(error_step)
+        logging.exception("%s analysis failed", label)
+        status = f"Failed: {error}"
+        result = None
+
+    with thread_lock:
+        messages[line] = f"{start} {status}"
+    return result
 
 
 def remove_near_zero_variance(df, threshold=None):
@@ -280,10 +291,8 @@ def preprocess_features_with_variance_filter(df, writer=None, analysis_type=""):
         return f"{', '.join(features[:max_display])}... ({len(features)} total)"
 
     if removed_features:
-        with thread_lock:
-            messages.append(
-                f"Removed {len(removed_features)} near-zero variance feature(s) from {analysis_type}: {format_feature_list(removed_features)}")
-            messages.append('')
+        logging.debug("Removed %s near-zero variance feature(s) from %s: %s",
+                      len(removed_features), analysis_type, format_feature_list(removed_features))
 
     if scaled_df_filtered.empty:
         return scaled_df_filtered, categories, {}, removed_features
@@ -578,8 +587,8 @@ def xgb_output(writer, results_data):
         pass
 
 
-def xgboost(df_selected, output_file, features, categories, suffix="", use_umap=False):
-    save_xgb = output_file + f'_XGB{suffix}.xlsx'
+def xgboost(df_selected, output_file, features, categories):
+    save_xgb = output_file + '_ML_XGBoost.xlsx'
     results_data = {}
 
     category_counts = categories.value_counts()
@@ -588,18 +597,16 @@ def xgboost(df_selected, output_file, features, categories, suffix="", use_umap=
         categories = categories[~categories.isin(singletons)]
         features = features.loc[categories.index]
         with thread_lock:
-            messages.append(f"XGBoost{suffix} excluded categories with one usable track: "
+            messages.append("XGBoost-Features excluded categories with one usable track: "
                             + ", ".join(map(str, singletons)))
     category_counts = category_counts[category_counts >= 2]
     if len(category_counts) < 2:
         return
-    use_kfold = not use_umap and category_counts.min() < min_required_xgb
+    use_kfold = category_counts.min() < min_required_xgb
 
     x_train, x_test, y_train, y_test, label_encoder, is_kfold = prepare_data_for_training(
         features, categories, use_kfold=use_kfold)
 
-    if use_umap:
-        x_train, x_test = fit_umap_split(x_train, x_test)
     best_params = optimize_hyperparameters_adaptive(x_train, y_train, is_kfold)
 
     if not is_kfold:
@@ -692,7 +699,7 @@ def xgboost(df_selected, output_file, features, categories, suffix="", use_umap=
 
                 pair_category_counts = category_counts.loc[[cat1, cat2]]
                 pair_min_count = int(pair_category_counts.min())
-                pair_use_kfold = not use_umap and pair_min_count < min_required_xgb
+                pair_use_kfold = pair_min_count < min_required_xgb
                 total_pair_samples = len(pair_labels)
 
                 cache_key = f"{pair_use_kfold}_{total_pair_samples//10*10}"
@@ -741,8 +748,6 @@ def xgboost(df_selected, output_file, features, categories, suffix="", use_umap=
                     x_train_pair, x_test_pair, y_train_pair, y_test_pair, label_encoder_pair, _ = prepare_data_for_training(
                         pair_data, pair_labels, use_kfold=pair_use_kfold)
 
-                    if use_umap:
-                        x_train_pair, x_test_pair = fit_umap_split(x_train_pair, x_test_pair)
                     if cache_key in param_cache:
                         best_params_pair = param_cache[cache_key]
                     else:
@@ -812,6 +817,7 @@ def xgboost(df_selected, output_file, features, categories, suffix="", use_umap=
 
     with pd.ExcelWriter(save_xgb, engine='xlsxwriter') as writer:
         xgb_output(writer, results_data)
+    return True
 
 
 def write_embedding_tests(scores, axes, writer):
@@ -863,14 +869,12 @@ def pca(df_selected, df_processed, savefile):
 
     explained = pd.DataFrame({'Explained variance ratio': model.explained_variance_ratio_[:n_components]}, index=axes)
     loadings = pd.DataFrame(model.components_[:n_components].T, index=df_processed.columns, columns=axes)
-    with pd.ExcelWriter(f'{savefile}_PCA.xlsx', engine='xlsxwriter') as writer:
+    with pd.ExcelWriter(f'{savefile}_ML_PCA.xlsx', engine='xlsxwriter') as writer:
         scores.to_excel(writer, sheet_name='PC scores', index=False)
         explained.to_excel(writer, sheet_name='PC explained variance')
         loadings.to_excel(writer, sheet_name='PC features')
         write_embedding_tests(scores, axes, writer)
 
-    with thread_lock:
-        messages.append(f"PCA done with {n_components} components explaining {cumulative_variance[n_components - 1]:.1%} of variance.")
     return scores
 
 
@@ -919,9 +923,6 @@ def tune_umap_plot(features):
     best_score = -np.inf
     winner = None
     trials = []
-    with thread_lock:
-        messages.append(f"Tuning the 2D UMAP plot with {len(neighbor_counts)} settings "
-                        f"on all {n_tracks} usable tracks...")
     for i, neighbors in enumerate(neighbor_counts):
         trial = {
             'Components': 2,
@@ -995,10 +996,6 @@ def umap_embedding(df_selected, df_processed, savefile):
         model = make_umap(df_processed, n_components=2)
         values = model.fit_transform(df_processed)
         tuning_settings = {'Parameter selection': '2D baseline (fewer than 12 usable tracks)'}
-    with thread_lock:
-        messages.append(f"UMAP plot settings: {tuning_settings['Parameter selection']}, "
-                        f"{model.n_components} dimensions, {model.n_neighbors} neighbors, "
-                        f"minimum distance {model.min_dist:g}.")
     axes = [f'UMAP{i + 1}' for i in range(model.n_components)]
     scores = embedding_scores(df_selected, df_processed.index, values, axes)
     settings = {
@@ -1012,7 +1009,7 @@ def umap_embedding(df_selected, df_processed, savefile):
         'Category tests': 'Exploratory tests of individual embedding coordinates',
         **tuning_settings,
     }
-    with pd.ExcelWriter(f'{savefile}_UMAP.xlsx', engine='xlsxwriter') as writer:
+    with pd.ExcelWriter(f'{savefile}_ML_UMAP.xlsx', engine='xlsxwriter') as writer:
         scores.to_excel(writer, sheet_name='UMAP scores', index=False)
         pd.DataFrame(settings.items(), columns=['Setting', 'Value']).to_excel(
             writer, sheet_name='UMAP settings', index=False
@@ -1020,8 +1017,42 @@ def umap_embedding(df_selected, df_processed, savefile):
         if trials is not None:
             trials.to_excel(writer, sheet_name='UMAP tuning', index=False)
         write_embedding_tests(scores, axes, writer)
-    with thread_lock:
-        messages.append(f"UMAP done with {model.n_components} dimensions.")
+    return scores
+
+
+def tsne_embedding(df_selected, df_processed, savefile):
+    n_tracks = len(df_processed)
+    if n_tracks < 3:
+        with thread_lock:
+            messages.append("t-SNE requires at least three usable tracks.")
+        return None
+
+    perplexity = min(35, max(1, (n_tracks - 1) // 3))
+    init = 'pca' if df_processed.shape[1] >= 2 else 'random'
+    model = TSNE(n_components=2, perplexity=perplexity, init=init, learning_rate='auto',
+                 random_state=random_seed, n_jobs=1)
+    values = model.fit_transform(df_processed.to_numpy())
+    scores = embedding_scores(df_selected, df_processed.index, values, ['TSNE1', 'TSNE2'])
+    evaluation_sizes = sorted({min(k, n_tracks - 1) for k in (15, 30)})
+    reference = NearestNeighbors(n_neighbors=max(evaluation_sizes)).fit(df_processed).kneighbors(
+        return_distance=False
+    )
+    settings = {
+        'Tracks': n_tracks,
+        'Components': model.n_components,
+        'Perplexity': model.perplexity,
+        'Metric': model.metric,
+        'Initialization': model.init,
+        'Learning rate': model.learning_rate_,
+        'Random seed': model.random_state,
+        'Overlap evaluation neighbors': ', '.join(map(str, evaluation_sizes)),
+        'Mean neighborhood overlap': umap_neighbor_overlap(values, reference, evaluation_sizes),
+    }
+    with pd.ExcelWriter(f'{savefile}_ML_tSNE.xlsx', engine='xlsxwriter') as writer:
+        scores.to_excel(writer, sheet_name='t-SNE scores', index=False)
+        pd.DataFrame(settings.items(), columns=['Setting', 'Value']).to_excel(
+            writer, sheet_name='t-SNE settings', index=False
+        )
     return scores
 
 
@@ -1038,19 +1069,6 @@ def preprocess_feature_split(train, test):
     scaled_test = scale_features(log_test, scaler)
     test_features, _ = aggregate_correlated_features(scaled_test, groups)
     return train_features, test_features
-
-
-def fit_umap_split(train, test):
-    train_features, test_features = preprocess_feature_split(train, test)
-    if train_features.empty:
-        raise ValueError('No varying features in the UMAP training split.')
-
-    model = make_umap(train_features)
-    train_values = model.fit_transform(train_features)
-    test_values = model.transform(test_features)
-    axes = [f'UMAP{i + 1}' for i in range(model.n_components)]
-    return (pd.DataFrame(train_values, columns=axes, index=train.index),
-            pd.DataFrame(test_values, columns=axes, index=test.index))
 
 
 def fit_autoencoder(values, n_components):
@@ -1141,7 +1159,7 @@ def autoencoder_embedding(df_selected, df_processed, savefile):
         'Validation': 'Five-fold track-level CV with preprocessing fitted within each fold',
         'Error units': 'Transformed and scaled summary features after correlated-feature aggregation',
     }
-    with pd.ExcelWriter(f'{savefile}_Autoencoder.xlsx', engine='xlsxwriter') as writer:
+    with pd.ExcelWriter(f'{savefile}_ML_Autoencoder.xlsx', engine='xlsxwriter') as writer:
         scores.to_excel(writer, sheet_name='AE scores', index=False)
         track_errors.to_excel(writer, sheet_name='Track reconstruction', index=False)
         feature_errors.to_excel(writer, sheet_name='Feature reconstruction', index=False)
@@ -1156,22 +1174,21 @@ def autoencoder_embedding(df_selected, df_processed, savefile):
         if affected:
             messages.append(f"Autoencoder reached {model.max_iter} epochs in {' and '.join(affected)}. "
                             "See the Autoencoder workbook for reconstruction errors.")
-        messages.append(f'Autoencoder done with {n_components} latent dimensions.')
     return scores
 
 
-def run_xgb_features(df, savefile, verbose, suffix):
+def run_xgb_features(df, savefile, verbose):
     selected, _, _ = prepare_data_for_analysis(df, min_required_xgb)
     if selected is None or selected['Category'].nunique() < 2:
         return
     if verbose:
-        with pd.ExcelWriter(f'{savefile}_XGB{suffix}_Verbose.xlsx', engine='xlsxwriter') as writer:
+        with pd.ExcelWriter(f'{savefile}_ML_XGB-Features_Verbose.xlsx', engine='xlsxwriter') as writer:
             features, categories, _, _ = preprocess_features_with_variance_filter(selected, writer, "XGBoost")
     else:
         features, categories, _, _ = preprocess_features_with_variance_filter(selected, None, "XGBoost")
 
     if not features.empty and categories.nunique() >= 2:
-        xgboost(selected, savefile, features, categories, suffix)
+        return xgboost(selected, savefile, features, categories)
 
 
 def ml_analysis(df_sum, parameters, savefile):
@@ -1193,49 +1210,38 @@ def ml_analysis(df_sum, parameters, savefile):
     processed = pd.DataFrame()
     if not df_selected.empty:
         if verbose:
-            with pd.ExcelWriter(f'{savefile}_PCA_Verbose.xlsx', engine='xlsxwriter') as writer:
+            with pd.ExcelWriter(f'{savefile}_ML_PCA_Verbose.xlsx', engine='xlsxwriter') as writer:
                 processed, _, _, _ = preprocess_features_with_variance_filter(df_selected, writer, "Embedding")
         else:
             processed, _, _, _ = preprocess_features_with_variance_filter(df_selected, None, "Embedding")
 
-    df_pcscores = df_umap = df_autoencoder = None
+    df_pcscores = df_umap = df_autoencoder = df_tsne = None
     has_varying_features = not processed.empty and (processed.var(ddof=0) > np.finfo(float).eps).any()
     if not has_varying_features:
         with thread_lock:
-            messages.append("PCA, UMAP, and autoencoder skipped: no varying features remain after preprocessing.")
+            messages.append("Embedding analyses skipped: no varying features remain after preprocessing.")
     else:
-        with thread_lock:
-            messages.append("Starting PCA...")
-        df_pcscores = safe_ml_operation(pca, "PCA", df_selected, processed, savefile)
+        df_pcscores = run_ml_stage("PCA", pca, df_selected, processed, savefile)
     complete_progress_step("PCA")
 
     if has_varying_features:
-        with thread_lock:
-            messages.append("Starting UMAP...")
-        df_umap = safe_ml_operation(umap_embedding, "UMAP", df_selected, processed, savefile)
+        df_umap = run_ml_stage("UMAP", umap_embedding, df_selected, processed, savefile)
     complete_progress_step("UMAP")
 
     if has_varying_features:
-        with thread_lock:
-            messages.append("Starting autoencoder...")
-        df_autoencoder = safe_ml_operation(autoencoder_embedding, "Autoencoder", df_selected, processed, savefile)
+        df_autoencoder = run_ml_stage("Autoencoder", autoencoder_embedding, df_selected, processed, savefile)
     complete_progress_step("Autoencoder")
+
+    if has_varying_features:
+        df_tsne = run_ml_stage("t-SNE", tsne_embedding, df_selected, processed, savefile)
+    complete_progress_step("t-SNE")
 
     if parameters.get('infile_categories', True):
         valid_tracks = df_selected.loc[processed.index]
         counts = df_selected['Category'].value_counts()
         eligible = counts[counts >= min_required_xgb].index
         if valid_tracks.loc[valid_tracks['Category'].isin(eligible), 'Category'].nunique() >= 2:
-            with thread_lock:
-                messages.append("Starting XGBoost...")
-            safe_ml_operation(run_xgb_features, None, df_selected, savefile, verbose, "-Features")
-            if df_pcscores is not None:
-                safe_ml_operation(run_xgb_features, None, df_pcscores, savefile, verbose, "-PCscores")
-            if df_umap is not None:
-                selected, categories, raw_features = prepare_data_for_analysis(valid_tracks, min_required_xgb)
-                if categories is not None and categories.nunique() >= 2:
-                    safe_ml_operation(xgboost, None, selected, savefile, raw_features, categories, "-UMAPscores",
-                                      use_umap=True)
+            run_ml_stage("XGBoost", run_xgb_features, df_selected, savefile, verbose)
         else:
             with thread_lock:
                 messages.append("XGBoost skipped: fewer than two eligible categories remain.")
@@ -1244,4 +1250,4 @@ def ml_analysis(df_sum, parameters, savefile):
     with thread_lock:
         messages.append(f"Machine learning analysis done in {int(time.time() - tic)} seconds.")
         messages.append('')
-    return df_pcscores, df_umap, df_autoencoder
+    return df_pcscores, df_umap, df_autoencoder, df_tsne

@@ -661,11 +661,11 @@ def summary_sheet(arr_segments, df_all_calcs, unique_objects, twodim_mode, param
         messages.append("")
     complete_progress_step("Summary")
 
-    df_pca = df_umap = df_autoencoder = None
+    df_pca = df_umap = df_autoencoder = df_tsne = None
     try:
-        df_pca, df_umap, df_autoencoder = ml_analysis(df_sum.copy(), parameters, savefile)
+        df_pca, df_umap, df_autoencoder, df_tsne = ml_analysis(df_sum.copy(), parameters, savefile)
     except XGBAbortException:
         pass
 
     return (df_sum, df_single_euclids, df_single_angles, df_msd, df_msd_sum_all,
-            df_msd_avg_per_cat, df_msd_std_per_cat, df_msd_loglogfits, df_pca, df_umap, df_autoencoder, df_removed, euclidean_filtered_count)
+            df_msd_avg_per_cat, df_msd_std_per_cat, df_msd_loglogfits, df_pca, df_umap, df_autoencoder, df_tsne, df_removed, euclidean_filtered_count)

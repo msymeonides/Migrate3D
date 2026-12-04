@@ -1419,8 +1419,8 @@ for (const panel of document.querySelectorAll('.figure-panel')) {
 
 
 def save_all_figures(df_sum, df_segments, df_pca, df_msd, df_msd_loglogfits, df_contacts, df_contpercat,
-                     savefile, cat_provided, twodim_mode, df_umap=None, df_autoencoder=None):
-    for df in [df_sum, df_segments, df_pca, df_umap, df_autoencoder, df_msd, df_contacts, df_contpercat]:
+                     savefile, cat_provided, twodim_mode, df_umap=None, df_autoencoder=None, df_tsne=None):
+    for df in [df_sum, df_segments, df_pca, df_umap, df_autoencoder, df_tsne, df_msd, df_contacts, df_contpercat]:
         if df is not None and not df.empty:
             if 'Object ID' in df.columns:
                 df['Object ID'] = df['Object ID'].astype(int)
@@ -1462,7 +1462,8 @@ def save_all_figures(df_sum, df_segments, df_pca, df_msd, df_msd_loglogfits, df_
 
     embedding_colors = get_category_color_map(categories)
     for method, scores, prefix in [
-        ('PCA', df_pca, 'PC'), ('UMAP', df_umap, 'UMAP'), ('Autoencoder', df_autoencoder, 'AE')
+        ('PCA', df_pca, 'PC'), ('UMAP', df_umap, 'UMAP'), ('Autoencoder', df_autoencoder, 'AE'),
+        ('TSNE', df_tsne, 'TSNE')
     ]:
         if scores is None or scores.empty:
             continue
@@ -1478,7 +1479,7 @@ def save_all_figures(df_sum, df_segments, df_pca, df_msd, df_msd_loglogfits, df_
             groups.append(dict(name=f'Cat {cat}', color=embedding_colors[str(cat)],
                                ids=group['Object ID'].astype(str).tolist(),
                                values=values.astype(object).where(values.notna(), None).to_dict('list')))
-        write_figure_report(f'{savefile}_Figures_{method}.html',
+        write_figure_report(f'{savefile}_Figures_ML_{method}.html',
                             [(title, fig) for title, fig in panels if fig is not None],
                             resizable_biplots=biplots is not None, component_data=dict(axes=axes, groups=groups))
 

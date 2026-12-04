@@ -341,7 +341,7 @@ app.layout = dbc.Container(
                                             'value': 'Attractors'},
                                         {'label': ' Helicity (calculates additional summary features; use for tracks which exhibit helical motion)',
                                             'value': 'Helicity'},
-                                        {'label': ' Generate Figures (creates figures for summary features, PCA, UMAP, autoencoder, and MSD)',
+                                        {'label': ' Generate Figures (creates figures for summary features, PCA, UMAP, autoencoder, t-SNE, and MSD)',
                                             'value': 'Generate Figures'}
                                     ],
                                     value=default_options,
