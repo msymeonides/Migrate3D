@@ -677,14 +677,23 @@ def enclosing_outline_path(points, padding):
     return 'M ' + ' L '.join(f'{x},{y}' for x, y in outline) + ' Z'
 
 
-def embedding_figures(scores, axes, color_map=None):
+def embedding_figures(scores, axes, color_map=None, *, distribution_axes=None):
     categories = sorted(scores['Category'].dropna().unique(), key=lambda x: str(x))
     if color_map is None:
         color_map = get_category_color_map(categories)
 
     # 1D violin plots
-    fig_1d = make_subplots(rows=math.ceil(len(axes) / 2), cols=min(2, len(axes)), subplot_titles=axes)
-    for i, pc in enumerate(axes):
+    violin_axes = axes if distribution_axes is None else distribution_axes
+    violin_rows = math.ceil(len(violin_axes) / 2)
+    violin_layout = {}
+    if distribution_axes is not None:
+        plot_height = 540 if violin_rows == 1 else 210 * violin_rows + 60 * (violin_rows - 1)
+        violin_layout['vertical_spacing'] = 60 / plot_height
+    fig_1d = make_subplots(rows=violin_rows, cols=min(2, len(violin_axes)),
+                           subplot_titles=violin_axes, **violin_layout)
+    if distribution_axes is not None:
+        fig_1d.update_layout(height=plot_height + 180)
+    for i, pc in enumerate(violin_axes):
         row, col = divmod(i, 2)
         for cat in categories:
             y = scores[scores['Category'] == cat][pc]
@@ -703,6 +712,7 @@ def embedding_figures(scores, axes, color_map=None):
     # 2D scatter plots
     axis_pairs = list(combinations(axes, 2))
     fig_2d = None
+    category_hulls = []
     if axis_pairs:
         n_rows = math.ceil(len(axis_pairs) / 3)
         fig_2d = make_subplots(rows=n_rows, cols=min(3, len(axis_pairs)),
@@ -740,10 +750,20 @@ def embedding_figures(scores, axes, color_map=None):
             )
             if len(categories) > 1:
                 points = df_cat[[x, y]].to_numpy(dtype=float)
-                fig_2d.add_shape(
-                    type='path', path=enclosing_outline_path(points, 0.01 * plot_span),
-                    line=dict(color=color_map[str(cat)]), layer='below', row=row + 1, col=col + 1
-                )
+                points = points[np.isfinite(points).all(axis=1)]
+                if not len(points):
+                    continue
+
+                padding = 0.01 * plot_span
+                color = color_map[str(cat)]
+                full_path = enclosing_outline_path(points, padding)
+                category_hulls.append(dict(trace=len(fig_2d.data) - 1, shape=len(fig_2d.layout.shapes),
+                                           padding=padding))
+                fig_2d.add_shape(type='path', path=full_path, line=dict(color=color, width=1),
+                                 opacity=0.28, layer='below', row=row + 1, col=col + 1)
+
+    if category_hulls:
+        fig_2d.update_layout(meta=dict(category_hulls=category_hulls))
 
     # 3D scatter plots
     axis_triples = list(combinations(axes, 3))
@@ -975,7 +995,7 @@ def contacts_figures(df_contacts, df_contpercat, color_map=None):
     return [fig]
 
 
-def write_figure_report(filename, panels, *, resizable_biplots=False):
+def write_figure_report(filename, panels, *, resizable_biplots=False, component_data=None):
     if not resizable_biplots and len(panels) == 1 and not any(trace.type == 'scattergl' for trace in panels[0][1].data):
         panels[0][1].write_html(filename, include_plotlyjs='cdn', config={'responsive': True})
         return
@@ -994,28 +1014,182 @@ summary {{padding: 8px; background: #f3f3f3; cursor: pointer; font-weight: 600;}
 .plot-size {{display: flex; align-items: center; gap: 8px; padding: 8px;}}
 .plot-selection {{display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 0 8px 8px;}}
 .selected-ids {{margin: 0 8px 8px;}}
-.plot-viewport {{overflow-x: auto;}}
-.plot-viewport .plot {{margin-inline: auto; min-height: 0;}}
+.plot-viewport .plot {{min-height: 0;}}
+.component-selector {{display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 8px;}}
 </style></head><body>
 ''')
+        if component_data is not None:
+            payload = json_dumps_safe(component_data).replace('</', '<\\/')
+            report.write(f'<script id="embedding-components" type="application/json">{payload}</script>')
         for index, (label, fig) in enumerate(panels):
             open_attr = ' open' if index == 0 else ''
             report.write(f'<details class="figure-panel"{open_attr}><summary>{escape(label)}</summary>')
+            if component_data is not None and label in ('2D scatter plots', '3D scatter plots'):
+                report.write('<form class="component-selector">')
+                for axis_index, axis in enumerate('XY' if label.startswith('2D') else 'XYZ'):
+                    report.write(f'<label>{axis} <select>')
+                    for choice, component in enumerate(component_data['axes']):
+                        selected = ' selected' if axis_index == choice else ''
+                        report.write(f'<option{selected}>{escape(component)}</option>')
+                    report.write('</select></label>')
+                report.write('<button type="submit" disabled>Plot selected axes</button>'
+                             '<button type="button" class="default-grid" hidden>Show default grid</button>'
+                             '<span role="status"></span></form>')
+            report.write('<div class="default-plot">')
             if resizable_biplots and index == 0:
                 report.write('<label class="plot-size">Plot size '
                              '<input type="range" min="50" max="200" step="10" value="100" disabled>'
-                             '<output>100%</output></label>'
-                             '<div class="plot-selection"><button type="button" disabled>Copy selected Object IDs</button>'
+                             '<output>100%</output></label>')
+                if fig.layout.meta and fig.layout.meta.get('category_hulls'):
+                    report.write('<label class="plot-size core-coverage">Core coverage '
+                                 '<input type="range" min="50" max="100" value="99" disabled>'
+                                 '<output>99%</output></label>')
+                report.write('<div class="plot-selection"><button type="button" disabled>Copy selected Object IDs</button>'
                              '<span role="status">Use Lasso Select or Box Select in the plot toolbar.</span></div>'
                              '<textarea class="selected-ids" aria-label="Selected Object IDs" rows="5" readonly hidden>'
                              '</textarea><div class="plot-viewport"><div class="plot"></div></div>')
             else:
                 report.write('<div class="plot"></div>')
-            report.write('<script type="application/json">')
+            report.write('</div><div class="custom-plot" hidden></div><script type="application/json">')
             report.write(to_json(fig).replace('</', '<\\/'))
             report.write('</script></details>\n')
         report.write('''<script>
 let webglAvailable;
+function resizeBiplots(plot, slider, subplotCount) {
+    const viewport = plot.parentElement;
+    let lastSize;
+    function resize() {
+        const width = viewport.clientWidth;
+        if (!width) return;
+        const {l, r, t, b} = plot._fullLayout._size;
+        const size = [width, slider.value, l, r, t, b].join();
+        if (size === lastSize) return;
+        lastSize = size;
+
+        const usableWidth = Math.max(1, width - l - r);
+        const columnGap = 68, rowGap = 76;
+        const columnsFor = side => Math.min(subplotCount, 3,
+            Math.max(1, Math.floor((usableWidth + columnGap) / (side + columnGap))));
+        const normalColumns = columnsFor(260);
+        const normalSide = Math.min(400, (usableWidth - (normalColumns - 1) * columnGap) / normalColumns);
+        const factor = slider.valueAsNumber / 100;
+        const side = Math.max(1, Math.round(factor <= 1 ? normalSide * factor :
+            normalSide + (usableWidth - normalSide) * (factor - 1)));
+        const columns = columnsFor(side);
+        const rows = Math.ceil(subplotCount / columns);
+        const usableHeight = rows * side + (rows - 1) * rowGap;
+        const changes = {width, height: usableHeight + t + b};
+        for (let i = 0; i < subplotCount; i++) {
+            const row = Math.floor(i / columns), col = i % columns;
+            const rowColumns = Math.min(columns, subplotCount - row * columns);
+            const rowWidth = rowColumns * side + (rowColumns - 1) * columnGap;
+            const left = (usableWidth - rowWidth) / 2 + col * (side + columnGap);
+            const top = usableHeight - row * (side + rowGap);
+            const suffix = i ? i + 1 : '';
+            changes['xaxis' + suffix + '.domain'] = [left / usableWidth, (left + side) / usableWidth];
+            changes['yaxis' + suffix + '.domain'] = [(top - side) / usableHeight, top / usableHeight];
+            changes['annotations[' + i + '].x'] = (left + side / 2) / usableWidth;
+            changes['annotations[' + i + '].y'] = top / usableHeight;
+        }
+        Plotly.relayout(plot, changes);
+    }
+    slider.addEventListener('change', resize);
+    const observer = new ResizeObserver(resize);
+    observer.observe(viewport);
+    return () => observer.disconnect();
+}
+
+function convexHull(points) {
+    const sorted = [...points].sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+    const unique = sorted.filter((p, i) => !i || p[0] !== sorted[i - 1][0] || p[1] !== sorted[i - 1][1]);
+    if (unique.length <= 2) return unique;
+
+    function chain(vertices) {
+        const hull = [];
+        for (const p of vertices) {
+            while (hull.length >= 2) {
+                const a = hull[hull.length - 2], b = hull[hull.length - 1];
+                if ((b[0] - a[0]) * (p[1] - a[1]) > (b[1] - a[1]) * (p[0] - a[0])) break;
+                hull.pop();
+            }
+            hull.push(p);
+        }
+        return hull.slice(0, -1);
+    }
+
+    return chain(unique).concat(chain(unique.reverse()));
+}
+
+function paddedHullPath(points, padding) {
+    const vertices = convexHull(points);
+    const padded = vertices.flatMap(([x, y]) => Array.from({length: 24}, (_, i) => {
+        const angle = i * 2 * Math.PI / 24;
+        return [x + Math.cos(angle) * padding, y + Math.sin(angle) * padding];
+    }));
+    return 'M ' + convexHull(padded).map(p => p.join(',')).join(' L ') + ' Z';
+}
+
+function enableCoreCoverage(panel, plot, hulls) {
+    const slider = panel.querySelector('.core-coverage input');
+    const value = panel.querySelector('.core-coverage output');
+    function median(values) {
+        values.sort((a, b) => a - b);
+        const mid = Math.floor(values.length / 2);
+        return (values[mid] + values[Math.floor((values.length - 1) / 2)]) / 2;
+    }
+    for (const hull of hulls) {
+        const {x, y} = plot._fullData[hull.trace];
+        const points = Array.from(x, (xi, i) => [xi, y[i]]).filter(p => p.every(Number.isFinite));
+        const cx = median(points.map(p => p[0])), cy = median(points.map(p => p[1]));
+        const distance = p => (p[0] - cx) ** 2 + (p[1] - cy) ** 2;
+        hull.points = points.sort((a, b) => distance(a) - distance(b));
+    }
+
+    let updating = false;
+    let pending = false;
+    async function update() {
+        if (updating) return;
+        updating = true;
+        try {
+            while (pending) {
+                pending = false;
+                const coverage = slider.valueAsNumber;
+                const changes = {};
+                for (const hull of hulls) {
+                    const full = plot.layout.shapes[hull.shape];
+                    const retained = Math.ceil(hull.points.length * coverage / 100);
+                    if (retained && retained !== hull.retained) {
+                        const path = retained < hull.points.length ?
+                            paddedHullPath(hull.points.slice(0, retained), hull.padding) : full.path;
+                        changes['shapes[' + hull.coreShape + '].path'] = path;
+                        hull.retained = retained;
+                    }
+                    // One legend item controls the category traces across all of the biplots.
+                    const trace = plot.data[hull.trace];
+                    const visible = trace.visible !== false && trace.visible !== 'legendonly';
+                    for (const i of [hull.shape, hull.coreShape]) {
+                        if (plot.layout.shapes[i].visible !== visible) changes['shapes[' + i + '].visible'] = visible;
+                    }
+                }
+                if (Object.keys(changes).length) await Plotly.relayout(plot, changes);
+            }
+        } finally {
+            updating = false;
+        }
+    }
+    function scheduleUpdate() {
+        pending = true;
+        requestAnimationFrame(update);
+    }
+    slider.addEventListener('input', () => {
+        value.value = slider.value + '%';
+        scheduleUpdate();
+    });
+    plot.on('plotly_restyle', scheduleUpdate);
+    slider.disabled = false;
+    scheduleUpdate();
+}
+
 function enableSelectionCopy(panel, plot) {
     const button = panel.querySelector('.plot-selection button');
     const status = panel.querySelector('.plot-selection [role="status"]');
@@ -1041,6 +1215,7 @@ function enableSelectionCopy(panel, plot) {
 
     plot.on('plotly_selected', updateSelection);
     plot.on('plotly_deselect', () => updateSelection());
+    updateSelection();
     button.addEventListener('click', async () => {
         const ids = selected;
         const text = ids.join('\\n');
@@ -1060,13 +1235,153 @@ function enableSelectionCopy(panel, plot) {
     });
 }
 
+function addCoreShapes(layout, hulls) {
+    for (const hull of hulls) {
+        const full = layout.shapes[hull.shape];
+        hull.coreShape = layout.shapes.length;
+        layout.shapes.push({...full, line: {...full.line, width: 2}, opacity: 0.95});
+    }
+}
+
+function configureBiplots(container, plot, figure, hulls) {
+    const scale = container.querySelector('.plot-size input');
+    const value = container.querySelector('.plot-size output');
+    enableSelectionCopy(container, plot);
+    if (hulls.length) enableCoreCoverage(container, plot, hulls);
+    scale.addEventListener('input', () => { value.value = scale.value + '%'; });
+    scale.disabled = false;
+    return resizeBiplots(plot, scale, figure.layout.annotations.length);
+}
+
+function componentFigure(axes, groups, template) {
+    const is3d = axes.length === 3;
+    const [x, y, z] = axes;
+    const data = groups.map(group => ({
+        type: template.data[0].type, x: group.values[x], y: group.values[y],
+        ...(is3d ? {z: group.values[z]} : {}),
+        text: group.ids, hovertemplate: 'Object ID: %{text}<extra></extra>',
+        mode: 'markers', marker: {...template.data[0].marker, color: group.color}, name: group.name
+    }));
+    const layout = {template: template.layout.template, height: is3d ? 1000 : 510, autosize: true};
+    const hulls = [];
+    if (is3d) {
+        layout.scene = {aspectmode: 'cube', xaxis: {title: {text: x}},
+                        yaxis: {title: {text: y}}, zaxis: {title: {text: z}}};
+    } else {
+        const bounds = axes.map(axis => {
+            let low = Infinity, high = -Infinity;
+            for (const group of groups) for (const value of group.values[axis]) {
+                if (Number.isFinite(value)) {
+                    low = Math.min(low, value);
+                    high = Math.max(high, value);
+                }
+            }
+            return low <= high ? [low, high] : [0, 0];
+        });
+        const span = Math.max(...bounds.map(([lo, hi]) => hi - lo)) || 1;
+        const range = index => {
+            const center = (bounds[index][0] + bounds[index][1]) / 2;
+            return [center - 0.54 * span, center + 0.54 * span];
+        };
+        layout.xaxis = {title: {text: x}, range: range(0), constrain: 'domain'};
+        layout.yaxis = {title: {text: y}, range: range(1), constrain: 'domain', scaleanchor: 'x', scaleratio: 1};
+        layout.annotations = [{text: x + ' vs ' + y, x: 0.5, y: 1, xref: 'paper', yref: 'paper',
+                               yanchor: 'bottom', showarrow: false}];
+        layout.shapes = [];
+        if (groups.length > 1) {
+            const padding = span * 0.01;
+            data.forEach((trace, index) => {
+                const points = trace.x.map((xi, i) => [xi, trace.y[i]]).filter(p => p.every(Number.isFinite));
+                if (!points.length) return;
+                hulls.push({trace: index, shape: layout.shapes.length, padding});
+                layout.shapes.push({type: 'path', path: paddedHullPath(points, padding), layer: 'below',
+                                    line: {color: trace.marker.color, width: 1}, opacity: 0.28});
+            });
+        }
+        addCoreShapes(layout, hulls);
+    }
+    return {data, layout, hulls};
+}
+
+let componentGroups;
+function enableComponentSelector(panel, template, config) {
+    const form = panel.querySelector('.component-selector');
+    if (!form) return;
+    const defaultView = panel.querySelector('.default-plot');
+    const custom = panel.querySelector('.custom-plot');
+    const reset = form.querySelector('.default-grid');
+    const status = form.querySelector('[role="status"]');
+    const submit = form.querySelector('[type="submit"]');
+    let disconnectResize;
+    form.addEventListener('submit', async event => {
+        event.preventDefault();
+        const axes = Array.from(form.querySelectorAll('select'), field => field.value);
+        if (new Set(axes).size !== axes.length) {
+            status.textContent = 'Choose different components for each axis.';
+            return;
+        }
+        status.textContent = '';
+        submit.disabled = true;
+        reset.disabled = true;
+        disconnectResize?.();
+        const previous = custom.querySelector('.plot');
+        if (previous) Plotly.purge(previous);
+        custom.replaceChildren();
+        defaultView.hidden = true;
+        custom.hidden = false;
+        try {
+            componentGroups ??= JSON.parse(document.querySelector('#embedding-components').textContent).groups;
+            const figure = componentFigure(axes, componentGroups, template);
+            const plot = document.createElement('div');
+            plot.className = 'plot';
+            if (axes.length === 2) {
+                for (const control of defaultView.querySelectorAll('.plot-size, .plot-selection, .selected-ids')) {
+                    custom.append(control.cloneNode(true));
+                }
+                const viewport = document.createElement('div');
+                viewport.className = 'plot-viewport';
+                viewport.append(plot);
+                custom.append(viewport);
+            } else {
+                custom.append(plot);
+            }
+            await Plotly.newPlot(plot, figure.data, figure.layout, config);
+            if (axes.length === 2) disconnectResize = configureBiplots(custom, plot, figure, figure.hulls);
+            reset.hidden = false;
+        } catch (error) {
+            custom.hidden = true;
+            defaultView.hidden = false;
+            reset.hidden = true;
+            status.textContent = 'Could not plot the selected components.';
+            console.error(error);
+        } finally {
+            submit.disabled = false;
+            reset.disabled = false;
+        }
+    });
+    reset.addEventListener('click', () => {
+        const plot = custom.querySelector('.plot');
+        disconnectResize?.();
+        if (plot) Plotly.purge(plot);
+        custom.replaceChildren();
+        custom.hidden = true;
+        defaultView.hidden = false;
+        reset.hidden = true;
+        status.textContent = '';
+    });
+    submit.disabled = false;
+}
+
 async function renderPanel(panel) {
     if (!panel.open || panel.dataset.rendered) return;
     panel.dataset.rendered = 'true';
     const data = panel.querySelector('script');
-    const plot = panel.querySelector('.plot');
+    const view = panel.querySelector('.default-plot');
+    const plot = view.querySelector('.plot');
     try {
         const figure = JSON.parse(data.textContent);
+        const hulls = view.querySelector('.core-coverage') ? figure.layout.meta.category_hulls : [];
+        addCoreShapes(figure.layout, hulls);
         if (figure.data.some(trace => trace.type === 'scattergl')) {
             if (webglAvailable === undefined) {
                 const gl = document.createElement('canvas').getContext('webgl');
@@ -1079,29 +1394,15 @@ async function renderPanel(panel) {
                 }
             }
         }
-        const scale = panel.querySelector('.plot-size input');
-        const config = {responsive: true};
-        if (scale) config.displayModeBar = true;
-        await Plotly.newPlot(plot, figure.data, figure.layout, config);
+        const scale = view.querySelector('.plot-size input');
+        const config = {responsive: !scale};
         if (scale) {
-            enableSelectionCopy(panel, plot);
-            const value = panel.querySelector('.plot-size output');
-            const viewport = plot.parentElement;
-            const baseHeight = figure.layout.height;
-            function resizePlot() {
-                if (!panel.open || !viewport.clientWidth) return;
-                const factor = scale.valueAsNumber / 100;
-                const width = Math.round(viewport.clientWidth * factor);
-                const height = Math.round(baseHeight * factor);
-                if (plot.layout.width === width && plot.layout.height === height) return;
-                plot.style.width = width + 'px';
-                Plotly.relayout(plot, {width, height});
-            }
-            scale.addEventListener('input', () => { value.value = scale.value + '%'; });
-            scale.addEventListener('change', resizePlot);
-            new ResizeObserver(resizePlot).observe(viewport);
-            scale.disabled = false;
+            config.displayModeBar = true;
+            config.plotGlPixelRatio = 1;
         }
+        await Plotly.newPlot(plot, figure.data, figure.layout, config);
+        if (scale) configureBiplots(view, plot, figure, hulls);
+        enableComponentSelector(panel, figure, config);
         data.remove();
     } catch (error) {
         delete panel.dataset.rendered;
@@ -1165,12 +1466,21 @@ def save_all_figures(df_sum, df_segments, df_pca, df_msd, df_msd_loglogfits, df_
     ]:
         if scores is None or scores.empty:
             continue
-        axes = [column for column in scores if column.startswith(prefix)][:4]
-        violin, biplots, scatter_3d = embedding_figures(scores, axes, color_map=embedding_colors)
+        axes = [column for column in scores if column.startswith(prefix)]
+        violin, biplots, scatter_3d = embedding_figures(
+            scores, axes[:4], color_map=embedding_colors,
+            distribution_axes=axes if method == 'PCA' else None
+        )
         panels = [('2D scatter plots', biplots), ('Distributions', violin), ('3D scatter plots', scatter_3d)]
+        groups = []
+        for cat, group in scores.groupby('Category', sort=True):
+            values = group[axes].replace([np.inf, -np.inf], np.nan)
+            groups.append(dict(name=f'Cat {cat}', color=embedding_colors[str(cat)],
+                               ids=group['Object ID'].astype(str).tolist(),
+                               values=values.astype(object).where(values.notna(), None).to_dict('list')))
         write_figure_report(f'{savefile}_Figures_{method}.html',
                             [(title, fig) for title, fig in panels if fig is not None],
-                            resizable_biplots=biplots is not None)
+                            resizable_biplots=biplots is not None, component_data=dict(axes=axes, groups=groups))
 
     if df_msd_loglogfits_long is not None:
         msd_fig_all, msd_category_figs, fit_stats = msd_graphs(df_msd, df_msd_loglogfits_long, color_map)
