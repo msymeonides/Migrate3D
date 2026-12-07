@@ -622,6 +622,13 @@ def summary_figures(df, fit_stats, color_map=None):
                     col=col_idx + 1
                 )
 
+            if col == TRACK_MSD_SLOPE:
+                fig.update_yaxes(
+                    range=[0, None],
+                    row=row + 1,
+                    col=col_idx + 1
+                )
+
     fig.update_layout(
         violinmode='group',
         plot_bgcolor='white',
